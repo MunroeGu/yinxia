@@ -18,10 +18,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.yinxia.music.R
 import com.yinxia.music.data.ArtworkLoader
@@ -32,6 +32,7 @@ import com.yinxia.music.ui.theme.gradientFor
  * 封面。尺寸完全交给调用方（modifier），这样列表、迷你条、播放页能共用一套逻辑。
  * 封面取不到时用与歌曲 id 绑定的渐变色 + 音符图标兜底，列表不会出现空洞。
  *
+ * [shape] 是封面的裁剪形状：列表/迷你条用圆角矩形，播放页的黑胶唱片用 [CircleShape]。
  * [targetPx] 是解码目标边长：列表/迷你条这类小尺寸传 [ArtworkLoader.SMALL_PX]，
  * 播放页用默认的 [ArtworkLoader.LARGE_PX]。它同时参与 remember 的 key ——
  * 一行被复用成另一种尺寸时必须重新取图，否则会拿小图去糊大图（或反过来）。
@@ -40,7 +41,7 @@ import com.yinxia.music.ui.theme.gradientFor
 fun Artwork(
     song: Song?,
     modifier: Modifier = Modifier,
-    cornerRadius: Dp = 12.dp,
+    shape: Shape = RoundedCornerShape(12.dp),
     targetPx: Int = ArtworkLoader.LARGE_PX,
 ) {
     val context = LocalContext.current
@@ -64,7 +65,7 @@ fun Artwork(
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(cornerRadius))
+            .clip(shape)
             .background(gradientBrush),
         contentAlignment = Alignment.Center,
     ) {

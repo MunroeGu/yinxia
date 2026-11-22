@@ -129,6 +129,29 @@ object ArtworkLoader {
         return seed
     }
 
+    /**
+     * 同步版取主色：只查内存缓存（先种子色、再位图现算），**不做任何 IO / 解码**。
+     *
+     * 给桌面插件的背板取色用——RemoteViews 的推送发生在主线程，不能挂起；
+     * 而插件推送时这首歌的封面十有八九已经在内存缓存里（列表/播放页刚显示过）。
+     * 缓存里什么都没有时返回 null，调用方退回默认背板，等下一次封面就绪后的推送再补色。
+     *
+     * 现算那一步是 24×24 缩放 + 几百个像素的直方图（见 [extractDominantColor]），
+     * 即使 seedCache 未命中也只是微秒级的主线程开销。
+     */
+    fun cachedDominantColor(songId: Long): Color? {
+        val smallKey = cacheKey(songId, SMALL_PX)
+        seedCache.get(smallKey)?.let { return it }
+
+        val bitmap = memoryCache.get(smallKey)?.asAndroidBitmap()
+            ?: memoryCache.get(cacheKey(songId, LARGE_PX))?.asAndroidBitmap()
+            ?: return null
+
+        val seed = extractDominantColor(bitmap) ?: return null
+        seedCache.put(smallKey, seed)
+        return seed
+    }
+
     fun clear() {
         memoryCache.evictAll()
         seedCache.evictAll()

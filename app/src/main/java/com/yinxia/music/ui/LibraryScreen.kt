@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -371,7 +372,7 @@ private fun SongRow(
         Artwork(
             song = song,
             modifier = Modifier.size(48.dp),
-            cornerRadius = 10.dp,
+            shape = RoundedCornerShape(10.dp),
             targetPx = ArtworkLoader.SMALL_PX,
         )
         Spacer(Modifier.width(14.dp))

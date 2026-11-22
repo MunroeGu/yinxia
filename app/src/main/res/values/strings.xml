@@ -93,4 +93,25 @@
     <string name="playlist_empty_hint">在音乐库里长按歌曲，选「歌单」加进来</string>
     <string name="action_confirm">确定</string>
     <string name="action_save">保存</string>
+
+    <!-- 歌词：唱片 -> 歌词的切换、空状态、联网匹配面板 -->
+    <string name="lyrics_title">歌词</string>
+    <string name="lyrics_open">查看歌词</string>
+    <string name="lyrics_open_hint">点击唱片看歌词</string>
+    <string name="lyrics_back_to_cover">返回封面</string>
+    <string name="lyrics_loading">正在读取歌词…</string>
+    <string name="lyrics_empty_title">还没有这首歌的歌词</string>
+    <string name="lyrics_empty_hint">联网搜索一下，挑一份最合适的歌词</string>
+    <string name="lyrics_search">搜索歌词</string>
+    <string name="lyrics_rematch">重新匹配</string>
+    <string name="lyrics_search_title">匹配歌词</string>
+    <string name="lyrics_searching_for">为「%1$s」搜索歌词</string>
+    <string name="lyrics_searching">正在搜索…</string>
+    <string name="lyrics_search_failed">搜索失败，请检查网络后重试</string>
+    <string name="lyrics_search_empty">没有找到匹配的歌词</string>
+    <string name="lyrics_search_retry">重试</string>
+    <string name="lyrics_synced_badge">同步歌词</string>
+    <string name="lyrics_plain_badge">纯文本</string>
+    <string name="lyrics_current">当前使用</string>
+    <string name="lyrics_save_failed">歌词保存失败，下次进来可能需要重新选择</string>
 </resources>

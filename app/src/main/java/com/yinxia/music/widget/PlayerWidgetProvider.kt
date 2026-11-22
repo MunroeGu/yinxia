@@ -70,6 +70,7 @@ class PlayerWidgetProvider : AppWidgetProvider() {
                 artist = controller.currentMediaItem?.mediaMetadata?.artist?.toString(),
                 isPlaying = controller.isPlaying,
                 cover = PlayerWidget.coverFor(controller.currentMediaItem?.mediaId?.toLongOrNull()),
+                songId = controller.currentMediaItem?.mediaId?.toLongOrNull() ?: -1L,
             )
         }
     }
@@ -108,6 +109,7 @@ class PlayerWidgetProvider : AppWidgetProvider() {
                 artist = controller.currentMediaItem?.mediaMetadata?.artist?.toString(),
                 isPlaying = controller.isPlaying,
                 cover = PlayerWidget.coverFor(controller.currentMediaItem?.mediaId?.toLongOrNull()),
+                songId = controller.currentMediaItem?.mediaId?.toLongOrNull() ?: -1L,
             )
         }
     }

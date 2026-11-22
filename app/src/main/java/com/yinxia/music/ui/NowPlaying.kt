@@ -1,28 +1,50 @@
 package com.yinxia.music.ui
 
+import android.widget.Toast
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -30,14 +52,26 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.Player
 import com.yinxia.music.R
+import com.yinxia.music.data.ArtworkLoader
+import com.yinxia.music.data.LyricsCandidate
+import com.yinxia.music.data.LyricsDoc
+import com.yinxia.music.data.LyricsRepository
 import com.yinxia.music.data.Song
 import com.yinxia.music.util.formatDuration
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * 全屏播放页（由 ModalBottomSheet 承载）。
  *
+ * 页面中间是一块「模式区」：默认是黑胶唱片，点一下交叉淡入成歌词，在歌词区任意处点一下再回到唱片。
+ * 两种视图共用 weight(1f) 的同一块区域，切换时整个面板的高度不会跳。
+ *
  * 进度条拖动期间用本地 dragPosition 显示，松手才 seek：
  * 否则每帧都把拖动位置写回播放器，会和播放进度互相打架，出现"拖不动"的抖动。
+ *
+ * 歌词数据刻意不经 App / PlayerViewModel：搜索、保存、读取都在这里直接调 [LyricsRepository]。
+ * 播放页自带一份歌词状态，[NowPlayingContent] 的调用签名因此一个字都不用改，App.kt 无需配合。
  */
 @Composable
 fun NowPlayingContent(
@@ -56,7 +90,58 @@ fun NowPlayingContent(
     onCycleRepeat: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var dragPosition by remember { mutableStateOf<Float?>(null) }
+
+    // 是否在歌词页。刻意不挂 song.id：正在读歌词时切歌不该被踹回封面，
+    // 新歌的歌词由下面的 LaunchedEffect(song.id) 负责换。
+    var showLyrics by remember { mutableStateOf(false) }
+    var showPicker by remember { mutableStateOf(false) }
+    var savedCandidate by remember { mutableStateOf<LyricsCandidate?>(null) }
+    var lyricsDoc by remember { mutableStateOf<LyricsDoc?>(null) }
+    var lyricsLoading by remember { mutableStateOf(true) }
+
+    // 播放位置每 500ms 就换一个新值。这里用 rememberUpdatedState 包一层再往下传：
+    // 歌词面板拿到的是同一个 State 实例，可以在自己的 derivedStateOf 里读它，
+    // 于是"进度变了但高亮行没变"的 2 次/秒更新不会波及任何一行歌词（见 LyricsPanel）。
+    val positionState = rememberUpdatedState(positionMs)
+
+    // 唱片角度自己算，不用 rememberInfiniteTransition：后者既不能暂停，
+    // 也没法"接着上次的角度转"（重新进入组合会从 0 开始，暂停/继续会直接跳回 0）。
+    // 这里只在播放时推进，暂停时协程直接退出，角度停在原处；继续播放从同一角度接着转。
+    // 状态提到 Crossfade 外面（就在这个函数里）持有，所以切到歌词页再切回来角度也不会重置。
+    val vinylAngle = remember { mutableStateOf(0f) }
+    LaunchedEffect(isPlaying) {
+        if (!isPlaying) return@LaunchedEffect
+        var lastFrameNs = 0L
+        while (isActive) {
+            withFrameNanos { frameNs ->
+                if (lastFrameNs != 0L) {
+                    // 从后台回来 / 严重掉帧时这一帧的 delta 可能是好几秒，
+                    // 按 MAX_FRAME_DELTA_NS 封顶，否则唱片会当着用户的面"跳"过一整圈
+                    val deltaNs = (frameNs - lastFrameNs).coerceAtMost(MAX_FRAME_DELTA_NS)
+                    vinylAngle.value = (vinylAngle.value +
+                        360f * (deltaNs / 1_000_000_000f) / SECONDS_PER_REVOLUTION) % 360f
+                }
+                lastFrameNs = frameNs
+            }
+        }
+    }
+
+    // 换歌：先清空上一首的歌词，再读"已经给这首歌保存过的那一份"
+    LaunchedEffect(song.id) {
+        lyricsLoading = true
+        lyricsDoc = null
+        savedCandidate = null
+        val saved = runCatching { LyricsRepository.loadSaved(context, song) }.getOrNull()
+        savedCandidate = saved
+        lyricsDoc = saved?.let { candidate ->
+            runCatching { LyricsRepository.parse(candidate) }.getOrNull()
+        }
+        lyricsLoading = false
+    }
 
     val total = durationMs.coerceAtLeast(1L)
     val shown = dragPosition?.toLong() ?: positionMs
@@ -64,40 +149,78 @@ fun NowPlayingContent(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            // 撑满面板：模式区用 weight(1f) 吃掉剩余高度，唱片 / 歌词切换时高度不会上下跳
+            .fillMaxHeight()
             .navigationBarsPadding()
             .padding(horizontal = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onCollapse) {
+        // 用 Box 三向对齐而不是 SpaceBetween：右侧在"重新匹配"和占位之间切换时，
+        // 标题始终停在正中间，不会跟着右边按钮的宽度左右跑
+        Box(modifier = Modifier.fillMaxWidth()) {
+            IconButton(
+                onClick = onCollapse,
+                modifier = Modifier.align(Alignment.CenterStart),
+            ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_chevron_down),
                     contentDescription = stringResource(R.string.action_close),
                 )
             }
             Text(
-                text = stringResource(R.string.now_playing),
+                text = stringResource(
+                    if (showLyrics) R.string.lyrics_title else R.string.now_playing,
+                ),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.align(Alignment.Center),
             )
-            Spacer(Modifier.size(48.dp))
+            if (showLyrics && lyricsDoc != null) {
+                TextButton(
+                    onClick = { showPicker = true },
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                ) {
+                    Text(
+                        text = stringResource(R.string.lyrics_rematch),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
         }
 
-        Spacer(Modifier.height(12.dp))
-
-        Artwork(
-            song = song,
+        Box(
             modifier = Modifier
-                .fillMaxWidth(0.72f)
-                .aspectRatio(1f),
-            cornerRadius = 24.dp,
-        )
+                .fillMaxWidth()
+                .weight(1f),
+        ) {
+            // 交叉淡入而不是直接替换：两套内容视觉差异很大，硬切会"闪"一下
+            Crossfade(
+                targetState = showLyrics,
+                animationSpec = tween(durationMillis = 280),
+                label = "nowPlayingView",
+            ) { lyricsVisible ->
+                if (lyricsVisible) {
+                    LyricsPanel(
+                        doc = lyricsDoc,
+                        loading = lyricsLoading,
+                        position = positionState,
+                        onBack = { showLyrics = false },
+                        onSearch = { showPicker = true },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    RecordPane(
+                        song = song,
+                        isPlaying = isPlaying,
+                        angle = { vinylAngle.value },
+                        onOpenLyrics = { showLyrics = true },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
 
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(8.dp))
 
         Text(
             text = song.title,
@@ -214,4 +337,217 @@ fun NowPlayingContent(
 
         Spacer(Modifier.height(24.dp))
     }
+
+    // 歌词匹配面板叠在播放页之上（它自己也是一个 ModalBottomSheet）
+    if (showPicker) {
+        LyricsPickerSheet(
+            song = song,
+            selectedId = savedCandidate?.id,
+            onPick = { candidate ->
+                showPicker = false
+                // 先解析、先显示，再落盘：解析是纯内存操作，用户点完立刻就能看到歌词；
+                // 存盘即使失败（磁盘满 / 仓库内部异常）也不该把已经能看的东西吞掉，只提示一句
+                lyricsDoc = runCatching { LyricsRepository.parse(candidate) }.getOrNull()
+                savedCandidate = candidate
+                showLyrics = true
+                scope.launch {
+                    val saved = runCatching {
+                        LyricsRepository.save(context, song, candidate)
+                    }.isSuccess
+                    if (!saved) {
+                        Toast.makeText(
+                            context,
+                            R.string.lyrics_save_failed,
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            },
+            onDismiss = { showPicker = false },
+        )
+    }
 }
+
+/**
+ * 唱片视图：居中的黑胶 + 一行"点击看歌词"的提示。
+ *
+ * 唱片边长取「可用宽、可用高减掉提示行」里小的那个，所以从 16:9 到 21:9 的屏幕
+ * 都不会出现唱片被裁掉一截的情况。
+ */
+@Composable
+private fun RecordPane(
+    song: Song,
+    isPlaying: Boolean,
+    angle: () -> Float,
+    onOpenLyrics: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val hint = stringResource(R.string.lyrics_open_hint)
+
+    BoxWithConstraints(
+        modifier = modifier
+            // 整块区域可点，而不只是圆盘本身：手指落在唱片边缘外一点点也能进歌词页。
+            // indication = null 是刻意的 —— 一张一直转的唱片上盖一层水波纹很难看。
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClickLabel = stringResource(R.string.lyrics_open),
+                onClick = onOpenLyrics,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        val side = minOf(maxWidth, (maxHeight - RECORD_HINT_SPACE).coerceAtLeast(0.dp))
+
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            VinylRecord(
+                song = song,
+                isPlaying = isPlaying,
+                angle = angle,
+                modifier = Modifier.size(side),
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = hint,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            )
+        }
+    }
+}
+
+/**
+ * 黑胶唱片：黑胶底盘 + 随盘旋转的圆形封面，中心画标签环和轴孔，右上角一根唱臂随播放搭上/抬起。
+ *
+ * 旋转的实现细节：
+ *  - 角度由调用方持有（[angle]），这里只负责读它。**读取发生在 graphicsLayer 的 lambda 里**，
+ *    也就是绘制阶段：每帧只让这一层失效，不会带着整个播放页重组（2 次/秒的进度更新已经够多了）。
+ *  - 暂停时上层协程退出、角度冻结；继续播放从同一角度接着转 —— 和真实唱机"停针再抬起接着放"一致。
+ *  - **旋转只套在封面上**。底盘沟槽是同心圆、圆对称，转起来没有任何视觉变化 ——
+ *    第一版把旋转加在底盘上、封面却静止，结果整个唱片看起来纹丝不动（这个 bug 的根因）。
+ *  - 标签环和轴孔同样是圆对称图形，所以放在旋转层外面画：效果一样，但每帧少重绘一层。
+ *  - 一圈 [SECONDS_PER_REVOLUTION]（20 秒）是主流音乐 App 唱片动画的常见速度，转太快会晕。
+ */
+@Composable
+private fun VinylRecord(
+    song: Song,
+    isPlaying: Boolean,
+    angle: () -> Float,
+    modifier: Modifier = Modifier,
+) {
+    // 唱臂：播放时针头搭在唱片沟槽区（顺时针压向中心方向），暂停时抬起离开盘面
+    val armAngle by animateFloatAsState(
+        targetValue = if (isPlaying) VINYL_ARM_ENGAGED else VINYL_ARM_LIFTED,
+        animationSpec = tween(durationMillis = 360),
+        label = "vinylArm",
+    )
+
+    // 颜色全部取自主题：换了主题/强调色之后唱片也跟着变，
+    // 不会出现"界面是紫的，唱片是另一套灰"的割裂感
+    val colors = MaterialTheme.colorScheme
+    val discColor = colors.surfaceContainerHighest
+    val grooveColor = colors.onSurface
+    val armColor = colors.onSurfaceVariant
+    val labelColor = colors.primary
+    val holeColor = colors.surface
+
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        // 黑胶底盘 + 沟槽纹理：同心圆是旋转对称的，转不转看不出来，静态画即可
+        Canvas(Modifier.fillMaxSize()) {
+            val radius = size.minDimension / 2f
+            drawCircle(color = discColor, radius = radius)
+            // 外缘一圈高光，勾出轮廓
+            drawCircle(
+                color = grooveColor.copy(alpha = 0.10f),
+                radius = radius - 1.dp.toPx(),
+                style = Stroke(width = 1.dp.toPx()),
+            )
+            // 封面外圈到盘缘之间的沟槽：很淡的几圈同心圆
+            listOf(0.760f, 0.800f, 0.845f, 0.895f).forEach { fraction ->
+                drawCircle(
+                    color = grooveColor.copy(alpha = 0.045f),
+                    radius = radius * fraction,
+                    style = Stroke(width = 1f),
+                )
+            }
+        }
+
+        // 圆形封面，直径约唱片的 70%。**包在旋转层里** —— 封面图案才是
+        // "唱片在转"的视觉主体，底盘沟槽转起来没有视觉变化
+        Artwork(
+            song = song,
+            modifier = Modifier
+                .fillMaxSize(0.70f)
+                .graphicsLayer { rotationZ = angle() },
+            shape = CircleShape,
+            targetPx = ArtworkLoader.LARGE_PX,
+        )
+
+        // 中心标签环 + 轴孔：黑胶的必要特征，少了它看起来就是一张圆形头像。
+        // 轴孔用面板底色（surface）画，视觉上像真的"透过去"了
+        Canvas(Modifier.fillMaxSize()) {
+            val radius = size.minDimension / 2f
+            drawCircle(
+                color = labelColor.copy(alpha = 0.55f),
+                radius = radius * CENTER_LABEL_RADIUS,
+                style = Stroke(width = 2.dp.toPx()),
+            )
+            drawCircle(color = holeColor, radius = radius * CENTER_HOLE_RADIUS)
+            drawCircle(
+                color = labelColor.copy(alpha = 0.80f),
+                radius = radius * CENTER_HOLE_RADIUS,
+                style = Stroke(width = 1.dp.toPx()),
+            )
+        }
+
+        // 唱臂：不随唱片转。pivot 固定在右上角，竖直向下为 0°，
+        // 正角把针头往盘心方向压（搭上），负角往外摆（抬起）。
+        Canvas(Modifier.fillMaxSize()) {
+            val pivot = Offset(size.width * 0.90f, size.height * 0.07f)
+            rotate(degrees = armAngle, pivot = pivot) {
+                val needle = Offset(pivot.x, pivot.y + size.height * 0.21f)
+                drawLine(
+                    color = armColor,
+                    start = pivot,
+                    end = needle,
+                    strokeWidth = 3.dp.toPx(),
+                    cap = StrokeCap.Round,
+                )
+                drawCircle(color = armColor, radius = 4.dp.toPx(), center = pivot)
+                drawCircle(color = labelColor, radius = 2.dp.toPx(), center = needle)
+            }
+        }
+    }
+}
+
+/** 一整圈用时：太快会有点晕，20 秒和主流音乐 App 的唱片动画速度一致 */
+private const val SECONDS_PER_REVOLUTION = 20f
+
+/**
+ * 单帧最大增量（纳秒）。
+ *
+ * withFrameNanos 在后台是不跑的，切回前台那一帧的 delta 可能是好几秒：
+ * 不封顶的话唱片会瞬间转过一整圈，看起来像"跳帧"。100ms 足够覆盖正常的掉帧。
+ */
+private const val MAX_FRAME_DELTA_NS = 100_000_000L
+
+/** 中心标签环半径（相对唱片半径） */
+private const val CENTER_LABEL_RADIUS = 0.18f
+
+/** 轴孔半径（相对唱片半径） */
+private const val CENTER_HOLE_RADIUS = 0.055f
+
+/** 「点击唱片看歌词」那一行提示预留的高度：12dp 间距 + 一行小字 */
+private val RECORD_HINT_SPACE = 34.dp
+
+/**
+ * 唱臂角度：0° = 竖直下垂。正角把针头往盘心方向压（搭上），负角往外摆（抬起）。
+ *
+ * 几何是按"搭上时针头落在外圈黑色轨道的中间"反推的（比例都相对容器边长）：
+ * 封面半径 = 0.35（fillMaxSize(0.70) 的一半），盘缘 = 0.50，轨道中线 = 0.425。
+ * 针头位置 = 轴点 (0.90, 0.07) + 长 0.21 的臂旋转 [VINYL_ARM_ENGAGED] 度，
+ * 代入 +10° 时针头到盘心的距离 ≈ 0.426 —— 正好压在轨道中线上。
+ * 抬起 -20° 时针头到盘心 ≈ 0.53，已在盘缘之外，视觉上就是"悬在唱片外面"。
+ */
+private const val VINYL_ARM_ENGAGED = 10f
+private const val VINYL_ARM_LIFTED = -20f
