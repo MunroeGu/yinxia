@@ -48,12 +48,16 @@ import kotlinx.coroutines.flow.first
  *
  * [position] 是"包着播放位置的 State"，不是裸的 Long：这样当前行号可以做成
  * [derivedStateOf]，进度每 500ms 更新一次时，只有"行号真的变了"才会让读取它的行失效。
+ *
+ * [showTranslation] 控制同步歌词的「原文 + 译文」双行显示：打开且当前文档里确实有译文时，
+ * 每行原文下面多一行更小更淡的译文；关掉或没有译文时，和以前一样一行一条。
  */
 @Composable
 fun LyricsPanel(
     doc: LyricsDoc?,
     loading: Boolean,
     position: State<Long>,
+    showTranslation: Boolean,
     onBack: () -> Unit,
     onSearch: () -> Unit,
     modifier: Modifier = Modifier,
@@ -86,6 +90,7 @@ fun LyricsPanel(
             current is LyricsDoc.Synced -> SyncedLyrics(
                 lines = current.lines,
                 position = position,
+                showTranslation = showTranslation,
                 modifier = Modifier.fillMaxSize(),
             )
 
@@ -113,6 +118,7 @@ fun LyricsPanel(
 private fun SyncedLyrics(
     lines: List<LyricsLine>,
     position: State<Long>,
+    showTranslation: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val activeIndex by remember(lines, position) {
@@ -122,7 +128,9 @@ private fun SyncedLyrics(
     // 换歌 / 换了另一份歌词时重建列表状态：不能把上一份歌词的滚动位置继承过来
     val listState = remember(lines) { LazyListState() }
 
-    LaunchedEffect(activeIndex) {
+    // 切换译文会改变每一行的高度（原文下面多一行），当前行会因此偏离中线，
+    // 所以把 showTranslation 也作为 key：开/关之后重新居中一次，而不是等下一次换行
+    LaunchedEffect(activeIndex, showTranslation) {
         if (activeIndex < 0) return@LaunchedEffect
         // LaunchedEffect 跑在 layout 之前，第一帧 layoutInfo 还是空的。
         // 等视口真的量出来再滚，否则"刚打开歌词页"那一次居中会静默失败（不滚也不报错）。
@@ -157,25 +165,69 @@ private fun SyncedLyrics(
     ) {
         itemsIndexed(lines) { index, line ->
             val active = index == activeIndex
-            Text(
-                text = line.text,
-                style = if (active) {
-                    MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                } else {
-                    MaterialTheme.typography.bodyMedium
-                },
-                // 当前行用强调色，其余行压淡：不用额外的动画/尺寸变化，
-                // 滚动时也不会因为行高跳动而抖
-                color = if (active) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                },
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-            )
+            // 空串 / 纯空白也算"没有译文"，否则会多出一行空气把行距撑开
+            val translation = line.translation?.takeIf { it.isNotBlank() }
+            if (showTranslation && translation != null) {
+                // 原文 + 译文两行：原文保持原来的字号、字重和强调色；
+                // 译文小一号、整体压暗，当前行略微提亮，让"正在唱的那句"连译文一起读得到。
+                // 译文的亮度是相对原文调的（原文满 alpha，译文始终更淡），不会抢掉主行。
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = line.text,
+                        style = if (active) {
+                            MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                        } else {
+                            MaterialTheme.typography.bodyMedium
+                        },
+                        // 当前行用强调色，其余行压淡：不用额外的动画/尺寸变化，
+                        // 滚动时也不会因为行高跳动而抖
+                        color = if (active) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                        },
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = translation,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (active) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                        },
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            } else {
+                Text(
+                    text = line.text,
+                    style = if (active) {
+                        MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                    } else {
+                        MaterialTheme.typography.bodyMedium
+                    },
+                    // 当前行用强调色，其余行压淡：不用额外的动画/尺寸变化，
+                    // 滚动时也不会因为行高跳动而抖
+                    color = if (active) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                    },
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                )
+            }
         }
     }
 }

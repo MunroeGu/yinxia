@@ -15,10 +15,15 @@ data class LyricsCandidate(
     val syncedLyrics: String?,
     val plainLyrics: String?,
     val source: String,
+    /**
+     * 和 [syncedLyrics] 时间戳一一对应的译文 LRC（当前只来自网易云 `tlyric`）。
+     * null = 这份候选没有译文，界面上就只显示原文。
+     */
+    val translatedLyrics: String? = null,
 )
 
-/** 一行带时间戳的歌词 */
-data class LyricsLine(val timeMs: Long, val text: String)
+/** 一行带时间戳的歌词；[translation] 是这句对应的译文，没有就是 null（界面只显示原文行） */
+data class LyricsLine(val timeMs: Long, val text: String, val translation: String? = null)
 
 /**
  * 解析后的歌词文档。

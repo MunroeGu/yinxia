@@ -130,6 +130,11 @@ class LibraryPreferences(context: Context) {
             prefs.edit().putBoolean(KEY_SHOW_DETAILS, value).apply()
         }
 
+    /** 歌词是否显示中文译文（原文 + 译文双行）。默认只显示原文 */
+    var showLyricsTranslation: Boolean
+        get() = prefs.getBoolean(KEY_LYRICS_TRANSLATION, false)
+        set(value) { prefs.edit().putBoolean(KEY_LYRICS_TRANSLATION, value).apply() }
+
     /** 自建歌单。用 JSON 存：数量少、结构简单，不值得为此引入数据库 */
     var playlists: List<Playlist>
         get() {
@@ -225,6 +230,7 @@ class LibraryPreferences(context: Context) {
         const val LIBRARY_SCOPE = "library"
         const val KEY_DEFAULT_ACCENT = "default_accent_argb"
         const val KEY_SHOW_DETAILS = "show_song_details"
+        const val KEY_LYRICS_TRANSLATION = "lyrics_translation"
         const val KEY_PLAYLISTS = "playlists"
         const val KEY_QUEUE = "queue_song_ids"
         const val KEY_QUEUE_INDEX = "queue_index"

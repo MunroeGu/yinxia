@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -40,6 +41,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -53,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.media3.common.Player
 import com.yinxia.music.R
 import com.yinxia.music.data.ArtworkLoader
+import com.yinxia.music.data.LibraryPreferences
 import com.yinxia.music.data.LyricsCandidate
 import com.yinxia.music.data.LyricsDoc
 import com.yinxia.music.data.LyricsRepository
@@ -103,6 +106,13 @@ fun NowPlayingContent(
     var lyricsDoc by remember { mutableStateOf<LyricsDoc?>(null) }
     var lyricsLoading by remember { mutableStateOf(true) }
 
+    // 「原文 / 原文+译文」是持久化偏好：进入页面时从 LibraryPreferences 读一次，
+    // 之后用本地 State 驱动重绘、并在点击时写回偏好。
+    // 写成 State 而不是每次渲染都去读 SharedPreferences，是为了「点一下立刻生效」——
+    // 读盘不是响应式的，写盘（apply）也是异步的，两者都靠不住。
+    val preferences = remember(context) { LibraryPreferences(context) }
+    var showTranslation by remember { mutableStateOf(preferences.showLyricsTranslation) }
+
     // 播放位置每 500ms 就换一个新值。这里用 rememberUpdatedState 包一层再往下传：
     // 歌词面板拿到的是同一个 State 实例，可以在自己的 derivedStateOf 里读它，
     // 于是"进度变了但高亮行没变"的 2 次/秒更新不会波及任何一行歌词（见 LyricsPanel）。
@@ -146,6 +156,13 @@ fun NowPlayingContent(
     val total = durationMs.coerceAtLeast(1L)
     val shown = dragPosition?.toLong() ?: positionMs
 
+    // 只有当前这份歌词真的带译文时才显示切换入口；没有译文就整个藏起来，
+    // 免得用户点到一个永远没有效果的按钮，也免得空状态下多一行没意义的控件。
+    // 纯文本歌词没有逐行译文，同样不显示。
+    val hasTranslation = (lyricsDoc as? LyricsDoc.Synced)
+        ?.lines
+        ?.any { !it.translation.isNullOrBlank() } == true
+
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -158,14 +175,41 @@ fun NowPlayingContent(
         // 用 Box 三向对齐而不是 SpaceBetween：右侧在"重新匹配"和占位之间切换时，
         // 标题始终停在正中间，不会跟着右边按钮的宽度左右跑
         Box(modifier = Modifier.fillMaxWidth()) {
-            IconButton(
-                onClick = onCollapse,
+            // 收起和「原文 / 原文+译文」都留在左边：标题必须永远居中，
+            // 右边只放「重新匹配」。窄屏上如果把两个按钮都塞到右边，midpoint 会和标题撞在一起
+            Row(
                 modifier = Modifier.align(Alignment.CenterStart),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_chevron_down),
-                    contentDescription = stringResource(R.string.action_close),
-                )
+                IconButton(onClick = onCollapse) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_chevron_down),
+                        contentDescription = stringResource(R.string.action_close),
+                    )
+                }
+                if (showLyrics && hasTranslation) {
+                    TextButton(
+                        onClick = {
+                            val next = !showTranslation
+                            showTranslation = next
+                            // 立刻写回偏好：杀进程/下次进播放页时还是用户刚选的那一档
+                            preferences.showLyricsTranslation = next
+                        },
+                        // 紧凑一点，别让标题居中所需的左右空间被它吃掉
+                        contentPadding = PaddingValues(horizontal = 8.dp),
+                    ) {
+                        Text(
+                            text = stringResource(
+                                if (showTranslation) {
+                                    R.string.lyrics_original_translated
+                                } else {
+                                    R.string.lyrics_original
+                                },
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                }
             }
             Text(
                 text = stringResource(
@@ -204,6 +248,7 @@ fun NowPlayingContent(
                         doc = lyricsDoc,
                         loading = lyricsLoading,
                         position = positionState,
+                        showTranslation = showTranslation,
                         onBack = { showLyrics = false },
                         onSearch = { showPicker = true },
                         modifier = Modifier.fillMaxSize(),
@@ -369,9 +414,9 @@ fun NowPlayingContent(
 }
 
 /**
- * 唱片视图：居中的黑胶 + 一行"点击看歌词"的提示。
+ * 唱片视图：居中的黑胶，整块区域点一下进歌词页。
  *
- * 唱片边长取「可用宽、可用高减掉提示行」里小的那个，所以从 16:9 到 21:9 的屏幕
+ * 唱片边长取「可用宽、可用高」里小的那个，所以从 16:9 到 21:9 的屏幕
  * 都不会出现唱片被裁掉一截的情况。
  */
 @Composable
@@ -383,7 +428,6 @@ private fun RecordPane(
     modifier: Modifier = Modifier,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val hint = stringResource(R.string.lyrics_open_hint)
 
     BoxWithConstraints(
         modifier = modifier
@@ -397,22 +441,14 @@ private fun RecordPane(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        val side = minOf(maxWidth, (maxHeight - RECORD_HINT_SPACE).coerceAtLeast(0.dp))
+        val side = minOf(maxWidth, maxHeight)
 
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            VinylRecord(
-                song = song,
-                isPlaying = isPlaying,
-                angle = angle,
-                modifier = Modifier.size(side),
-            )
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = hint,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-            )
-        }
+        VinylRecord(
+            song = song,
+            isPlaying = isPlaying,
+            angle = angle,
+            modifier = Modifier.size(side),
+        )
     }
 }
 
@@ -442,11 +478,17 @@ private fun VinylRecord(
         label = "vinylArm",
     )
 
-    // 颜色全部取自主题：换了主题/强调色之后唱片也跟着变，
-    // 不会出现"界面是紫的，唱片是另一套灰"的割裂感
+    // 黑胶本身就是黑色的：这是唱片的物理材质，不是"跟随主题的表面色"。
+    // 之前用 surfaceContainerHighest，浅色主题下会变成一张浅灰唱片，看着像块塑料板，
+    // 所以盘面和盘缘在这里硬编码成黑色；标签环、轴孔与唱臂仍然取主题色，
+    // 换强调色时中心装饰照样跟着变，不会破坏主题系统。
     val colors = MaterialTheme.colorScheme
-    val discColor = colors.surfaceContainerHighest
-    val grooveColor = colors.onSurface
+    val discColor = Color(0xFF111111)
+    val rimColor = Color(0xFF1C1C1C)
+    // 沟槽是黑盘上的反光：用固定的黑白两色低透明度来画，
+    // 不依赖 onSurface（它在浅色主题下近黑、深色主题下近白，沟槽会忽深忽浅）
+    val grooveLight = Color.White.copy(alpha = 0.055f)
+    val grooveDark = Color.Black.copy(alpha = 0.35f)
     val armColor = colors.onSurfaceVariant
     val labelColor = colors.primary
     val holeColor = colors.surface
@@ -456,16 +498,16 @@ private fun VinylRecord(
         Canvas(Modifier.fillMaxSize()) {
             val radius = size.minDimension / 2f
             drawCircle(color = discColor, radius = radius)
-            // 外缘一圈高光，勾出轮廓
+            // 外缘一圈略亮的黑边，勾出盘缘轮廓：盘面是黑的，深色背景里没有它就看不出边界
             drawCircle(
-                color = grooveColor.copy(alpha = 0.10f),
+                color = rimColor,
                 radius = radius - 1.dp.toPx(),
-                style = Stroke(width = 1.dp.toPx()),
+                style = Stroke(width = 2.dp.toPx()),
             )
-            // 封面外圈到盘缘之间的沟槽：很淡的几圈同心圆
-            listOf(0.760f, 0.800f, 0.845f, 0.895f).forEach { fraction ->
+            // 封面外圈到盘缘之间的沟槽：黑白交替的几圈细同心圆，模拟反光与阴影
+            listOf(0.760f, 0.800f, 0.845f, 0.895f).forEachIndexed { index, fraction ->
                 drawCircle(
-                    color = grooveColor.copy(alpha = 0.045f),
+                    color = if (index % 2 == 0) grooveLight else grooveDark,
                     radius = radius * fraction,
                     style = Stroke(width = 1f),
                 )
@@ -536,9 +578,6 @@ private const val CENTER_LABEL_RADIUS = 0.18f
 
 /** 轴孔半径（相对唱片半径） */
 private const val CENTER_HOLE_RADIUS = 0.055f
-
-/** 「点击唱片看歌词」那一行提示预留的高度：12dp 间距 + 一行小字 */
-private val RECORD_HINT_SPACE = 34.dp
 
 /**
  * 唱臂角度：0° = 竖直下垂。正角把针头往盘心方向压（搭上），负角往外摆（抬起）。

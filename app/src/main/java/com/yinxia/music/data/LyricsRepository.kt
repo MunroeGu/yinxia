@@ -34,7 +34,7 @@ object LyricsRepository {
     /** 搜索：`?s=<关键词>&type=1&limit=n`，返回歌曲列表，不含歌词 */
     private const val SEARCH_BASE = "https://music.163.com/api/search/get/web"
 
-    /** 单曲歌词：`?id=<songId>&lv=1&kv=1&tv=-1`，正文在 `lrc.lyric` 里 */
+    /** 单曲歌词：`?id=<songId>&lv=1&kv=1&tv=-1`。原文在 `lrc.lyric`，译文在 `tlyric.lyric`（时间戳一一对应） */
     private const val LYRIC_BASE = "https://music.163.com/api/song/lyric"
 
     /** 这个接口对浏览器 UA + Referer 有校验，缺了会返回错误页而不是 JSON */
@@ -64,6 +64,9 @@ object LyricsRepository {
     /** 时长匹配的容忍度（秒）：同名不同版本（live/伴奏）通常差得比这个多 */
     private const val DURATION_TOLERANCE_S = 5L
 
+    /** 原文/译文按时间戳对齐的容差（毫秒）：多数文件精确相等，少数会差几毫秒 */
+    private const val TRANSLATION_TOLERANCE_MS = 120L
+
     // ===================================================================================
     // 对外接口
     // ===================================================================================
@@ -89,10 +92,14 @@ object LyricsRepository {
             // 一次只取一首：这是网页端自用的接口，并发一批请求容易被限流/风控。
             // 顺序取几条大约一秒出头，面板上反正也是转圈状态。
             val lyrics = runCatching { fetchSyncedLyrics(remoteId) }.getOrNull()
-                ?.takeIf { it.isNotBlank() }
-                // 两个歌词字段都空（纯音乐、未收录）就直接丢掉，不留一条点进去没词的候选
+                ?.takeIf { it.original.isNotBlank() }
+                // 原文为空（纯音乐、未收录）就直接丢掉，不留一条点进去没词的候选。
+                // 只有译文、没有原文的情况也按"没歌词"处理：时间轴在原文那边
                 ?: continue
-            result += row.copy(syncedLyrics = lyrics)
+            result += row.copy(
+                syncedLyrics = lyrics.original,
+                translatedLyrics = lyrics.translated?.takeIf { it.isNotBlank() },
+            )
             if (result.size >= MAX_RESULTS) break
         }
 
@@ -113,7 +120,16 @@ object LyricsRepository {
         val synced = candidate.syncedLyrics
         if (!synced.isNullOrBlank()) {
             val lines = parseLrc(synced)
-            if (lines.isNotEmpty()) return LyricsDoc.Synced(lines)
+            if (lines.isNotEmpty()) {
+                // 译文单独是一份同时间戳的 LRC：解析成行后按时间对齐挂到原文行上。
+                // 没有译文、或译文解析不出行，就直接用原文行（translation 全为 null）
+                val translations = candidate.translatedLyrics
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { parseLrc(it) }
+                    .orEmpty()
+                val merged = if (translations.isEmpty()) lines else mergeTranslations(lines, translations)
+                return LyricsDoc.Synced(merged)
+            }
         }
         val plain = candidate.plainLyrics?.trim()
         if (!plain.isNullOrEmpty()) return LyricsDoc.Plain(plain)
@@ -153,6 +169,7 @@ object LyricsRepository {
                     val seconds = candidate.durationSeconds
                     if (seconds == null) put("durationSeconds", JSONObject.NULL) else put("durationSeconds", seconds)
                     putNullable("syncedLyrics", candidate.syncedLyrics)
+                    putNullable("translatedLyrics", candidate.translatedLyrics)
                     putNullable("plainLyrics", candidate.plainLyrics)
                     put("source", candidate.source)
                 })
@@ -198,6 +215,7 @@ object LyricsRepository {
                 null
             },
             syncedLyrics = candidate.optNullableString("syncedLyrics"),
+            translatedLyrics = candidate.optNullableString("translatedLyrics"),
             plainLyrics = candidate.optNullableString("plainLyrics"),
             source = candidate.optString("source").ifBlank { SOURCE },
         )
@@ -230,7 +248,7 @@ object LyricsRepository {
         return "$SEARCH_BASE?csrf_token=&s=$encoded&type=1&offset=0&total=true&limit=$SEARCH_LIMIT"
     }
 
-    /** 单曲歌词地址。`tv=-1` 顺便要翻译，但我们暂时只用 `lrc`（原文），`tlyric` 先忽略 */
+    /** 单曲歌词地址。`tv=-1` 顺便要翻译：`lrc` 是原文，`tlyric` 是带同样时间戳的译文 */
     private fun lyricUrl(remoteId: Long): String = "$LYRIC_BASE?id=$remoteId&lv=1&kv=1&tv=-1"
 
     /**
@@ -257,12 +275,22 @@ object LyricsRepository {
         }
     }
 
-    /** 取一首歌的 LRC 原文；未收录/纯音乐时接口返回空串或干脆没有 `lrc` 字段，都当"没有歌词" */
-    private fun fetchSyncedLyrics(remoteId: Long): String? {
+    /**
+     * 取一首歌的歌词：原文必取，译文尽力而为。
+     *
+     * 未收录/纯音乐时接口返回空串或干脆没有 `lrc` 字段，原文为空就当"没有歌词"返回 null；
+     * 没有 `tlyric`（很多外语歌就是没有）只是没有译文，原文照常返回。
+     */
+    private fun fetchSyncedLyrics(remoteId: Long): RemoteLyrics? {
         val json = JSONObject(request(lyricUrl(remoteId)))
-        val lrc = json.optJSONObject("lrc")?.optString("lyric").orEmpty()
-        return lrc.takeIf { it.isNotBlank() }
+        val original = json.optJSONObject("lrc")?.optString("lyric").orEmpty()
+        if (original.isBlank()) return null
+        val translated = json.optJSONObject("tlyric")?.optString("lyric").orEmpty()
+        return RemoteLyrics(original = original, translated = translated.takeIf { it.isNotBlank() })
     }
+
+    /** 单曲接口里和 `lrc` 并列的歌词字段；[translated] 为 null 表示这首歌没有译文 */
+    private data class RemoteLyrics(val original: String, val translated: String?)
 
     // ===================================================================================
     // 解析
@@ -271,7 +299,7 @@ object LyricsRepository {
     /**
      * 搜索响应 → 候选列表。
      *
-     * 注意这里还拿不到歌词（歌词是第二条请求），所以"两个歌词字段都空就丢弃"的规则
+     * 注意这里还拿不到歌词（歌词是第二条请求），所以"原文为空就丢弃"的规则
      * 放在 [search] 里、取到 LRC 之后才生效。
      */
     private fun parseCandidates(json: String): List<LyricsCandidate> {
@@ -382,6 +410,42 @@ object LyricsRepository {
         return lines
             .map { it.copy(timeMs = (it.timeMs + offsetMs).coerceAtLeast(0L)) }
             .sortedBy { it.timeMs }
+    }
+
+    /**
+     * 把译文行按时间戳挂到原文行上。
+     *
+     * 两份列表都已是时间升序，用游标扫一遍而不是每行重新搜：常见歌词几百行，双指针就是 O(n)。
+     * 每行取差距最小、且落在 ±[TRANSLATION_TOLERANCE_MS] 内的那条译文；
+     * 找不到就是 null —— 只是这一行不显示译文，**绝不丢原文行**。
+     */
+    private fun mergeTranslations(
+        original: List<LyricsLine>,
+        translated: List<LyricsLine>,
+    ): List<LyricsLine> {
+        var cursor = 0
+        return original.map { line ->
+            // 早于容差窗口的译文不可能再匹配后面的原文行，直接跳过
+            while (cursor < translated.size &&
+                translated[cursor].timeMs < line.timeMs - TRANSLATION_TOLERANCE_MS
+            ) {
+                cursor++
+            }
+
+            var best: LyricsLine? = null
+            var index = cursor
+            while (index < translated.size &&
+                translated[index].timeMs <= line.timeMs + TRANSLATION_TOLERANCE_MS
+            ) {
+                val candidate = translated[index]
+                if (best == null || abs(candidate.timeMs - line.timeMs) < abs(best.timeMs - line.timeMs)) {
+                    best = candidate
+                }
+                index++
+            }
+
+            line.copy(translation = best?.text)
+        }
     }
 
     /**
