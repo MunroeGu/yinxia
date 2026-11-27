@@ -214,10 +214,13 @@ private fun SyncedLyrics(
         // 之前"跨得远就瞬移"是错的：在歌词里瞬移非常刺眼（用户反馈"滚动动效太糟糕"）；
         // 而 animateScrollToItem 的默认时长随距离增长，跨几十行要一秒多（又变成"追不上歌"）。
         // 固定 240ms 两头都解决：始终平滑，且永远在眨眼间到位。
+        // 注意：animateScrollToItem 只有 index / scrollOffset 两个参数，**没有 animationSpec**
+        // （这个 Compose 版本的签名就是这样，别按记忆加时长参数）。
+        // 也正因为有了上面的"舒适带"，每次最多只跨两三行，默认动画本来就短 ——
+        // 不需要、也没法自己去控制时长。
         listState.animateScrollToItem(
             index = activeIndex,
             scrollOffset = centerOffset,
-            animationSpec = Motion.fade(durationMillis = 240),
         )
     }
 
