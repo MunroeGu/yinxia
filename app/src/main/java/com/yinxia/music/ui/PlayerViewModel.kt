@@ -69,6 +69,15 @@ data class PlaybackUiState(
     val currentSongId: Long = NO_SONG_ID,
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
+    /**
+     * [positionMs] 是在哪一刻采到的（`SystemClock.elapsedRealtime()`）。
+     *
+     * 为什么需要它：进度只在播放中每 500ms 采一次，而歌词时间戳精确到 10ms。
+     * 界面上只要拿"采样值 + 采样之后流逝的真实时间"就能外推出当前位置，
+     * 歌词高亮的误差从最多 500ms 降到几十 ms —— 否则听起来就像
+     * "歌词的时钟和歌曲的时钟刻度不一样"（用户反馈过）。
+     */
+    val positionSampledAtMs: Long = 0L,
     val durationMs: Long = 0L,
     val shuffleEnabled: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
@@ -255,6 +264,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         connection.controller?.seekTo(positionMs)
     }
 
+    /**
+     * 外推后的当前播放位置（毫秒）：`positionMs` + 采样之后流逝的真实时间。
+     *
+     * 给歌词高亮用。ViewModel 的进度心跳是 500ms 一次，直接拿 [PlaybackUiState.positionMs]
+     * 去对齐歌词会最多晚半秒 —— 晚多少取决于"这一行的起始时刻"落在 500ms 窗口的哪个位置，
+     * 所以主观感受是"歌词的时钟和歌曲的时钟最小刻度不一致"（用户原话）。
+     *
+     * 这里每调用一次就按 [SystemClock.elapsedRealtime] 现算，纯计算、无 IO、不写状态；
+     * 歌词面板以 ~60ms 的频率读它，误差上限 60ms，肉眼分辨不出来。
+     * 暂停时直接返回采样值（位置不会自己走，外推反而会错）。
+     */
+    fun estimatedPositionMs(): Long {
+        val state = _playback.value
+        if (!state.isPlaying || state.positionSampledAtMs <= 0L) return state.positionMs
+
+        val elapsed = (SystemClock.elapsedRealtime() - state.positionSampledAtMs).coerceAtLeast(0L)
+        val estimated = state.positionMs + elapsed
+        // 不能越过歌曲结尾：否则最后一行会提前"唱完"，进度条也会被推过 100%
+        return if (state.durationMs > 0L) estimated.coerceAtMost(state.durationMs) else estimated
+    }
+
     fun toggleShuffle() {
         val controller = connection.controller ?: return
         controller.shuffleModeEnabled = !controller.shuffleModeEnabled
@@ -300,12 +330,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val fallbackDuration = song?.durationMs ?: 0L
         val positionMs = controller.currentPosition.coerceAtLeast(0L)
         val isPlaying = controller.isPlaying
+        // 采样时刻必须和 positionMs 同一瞬间取，界面靠这两个值外推当前位置
+        val sampledAtMs = SystemClock.elapsedRealtime()
 
         _playback.update {
             it.copy(
                 currentSongId = currentSongId,
                 isPlaying = isPlaying,
                 positionMs = positionMs,
+                positionSampledAtMs = sampledAtMs,
                 durationMs = if (playerDuration > 0L) playerDuration else fallbackDuration,
                 shuffleEnabled = controller.shuffleModeEnabled,
                 repeatMode = controller.repeatMode,

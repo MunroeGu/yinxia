@@ -2,8 +2,13 @@ package com.yinxia.music.ui
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -51,6 +56,7 @@ import com.yinxia.music.data.ArtworkLoader
 import com.yinxia.music.data.Playlist
 import com.yinxia.music.data.SortMode
 import com.yinxia.music.ui.theme.AccentTheme
+import com.yinxia.music.ui.theme.Motion
 import com.yinxia.music.ui.theme.accentForTheme
 import kotlinx.coroutines.launch
 
@@ -335,15 +341,35 @@ private fun YinxiaAppContent(
             }
         },
         bottomBar = {
-            if (currentSong != null) {
-                MiniPlayer(
-                    song = currentSong,
-                    isPlaying = isPlaying,
-                    progress = playback.progress,
-                    onExpand = { showNowPlaying = true },
-                    onTogglePlay = viewModel::togglePlayPause,
-                    onNext = viewModel::next,
-                )
+            // 退场动画播放期间 currentSong 已经是 null 了，直接读它的话"滑出去"的会是一条空栏。
+            // 所以记住最后一个非空歌曲，进/出两段动画都有内容可画。
+            val miniSong = remember { mutableStateOf(currentSong) }
+            LaunchedEffect(currentSong) {
+                if (currentSong != null) miniSong.value = currentSong
+            }
+
+            // 从下"弹"上来。之前是硬闪现：一放歌，底部就凭空多出一条，列表也没个准备过程。
+            AnimatedVisibility(
+                visible = currentSong != null,
+                enter = slideInVertically(
+                    initialOffsetY = { it },
+                    animationSpec = Motion.bouncy(),
+                ) + fadeIn(animationSpec = Motion.fade(160)),
+                exit = slideOutVertically(
+                    targetOffsetY = { it },
+                    animationSpec = Motion.fade(150),
+                ) + fadeOut(animationSpec = Motion.fade(120)),
+            ) {
+                miniSong.value?.let { song ->
+                    MiniPlayer(
+                        song = song,
+                        isPlaying = isPlaying,
+                        progress = playback.progress,
+                        onExpand = { showNowPlaying = true },
+                        onTogglePlay = viewModel::togglePlayPause,
+                        onNext = viewModel::next,
+                    )
+                }
             }
         },
     ) { innerPadding ->
@@ -571,6 +597,8 @@ private fun YinxiaAppContent(
                 song = currentSong,
                 isPlaying = playback.isPlaying,
                 positionMs = playback.positionMs,
+                // 歌词高亮用这个：按真实流逝时间外推，不受 500ms 进度心跳的粒度限制
+                positionNow = viewModel::estimatedPositionMs,
                 durationMs = playback.durationMs,
                 shuffleEnabled = playback.shuffleEnabled,
                 repeatMode = playback.repeatMode,

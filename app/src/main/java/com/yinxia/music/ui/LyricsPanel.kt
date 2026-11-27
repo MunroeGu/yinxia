@@ -1,5 +1,7 @@
 package com.yinxia.music.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -25,10 +27,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -36,7 +40,16 @@ import androidx.compose.ui.unit.dp
 import com.yinxia.music.R
 import com.yinxia.music.data.LyricsDoc
 import com.yinxia.music.data.LyricsLine
+import com.yinxia.music.ui.theme.Motion
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlin.math.abs
+
+/** 歌词时钟的刷新间隔（毫秒）。60ms ≈ 16 次/秒：误差上限 60ms，肉眼分辨不出来，代价也可以忽略 */
+private const val LYRICS_TICK_MS = 60L
+
+/** 自动滚动跨行超过这个数就直接跳，不做 animate（动画时长跟跨行数成正比，会明显落后于歌） */
+private const val LYRICS_JUMP_THRESHOLD = 4
 
 /**
  * 播放页里的歌词面板：铺满整块模式区，**在这个区域任意处点一下都回到唱片**。
@@ -46,8 +59,11 @@ import kotlinx.coroutines.flow.first
  *  - 有 [LyricsDoc.Plain]：一整段可滚动的文本；
  *  - 没有 / 正在读：空状态（带「搜索歌词」）或加载态。
  *
- * [position] 是"包着播放位置的 State"，不是裸的 Long：这样当前行号可以做成
- * [derivedStateOf]，进度每 500ms 更新一次时，只有"行号真的变了"才会让读取它的行失效。
+ * [positionNow] 返回"当前播放位置（毫秒）"，由上层按真实流逝时间外推得到；
+ * 面板自己以 [LYRICS_TICK_MS] 的频率去读它，而不是等播放进度那 500ms 一次的更新 ——
+ * 后者会让高亮行最多晚半秒，用户会感觉"歌词的时钟和歌曲的时钟刻度不一样"。
+ *
+ * [isPlaying] 只用来决定要不要继续跑这个时钟：暂停时位置不再变化，读一次准值就停。
  *
  * [showTranslation] 控制同步歌词的「原文 + 译文」双行显示：打开且当前文档里确实有译文时，
  * 每行原文下面多一行更小更淡的译文；关掉或没有译文时，和以前一样一行一条。
@@ -56,7 +72,8 @@ import kotlinx.coroutines.flow.first
 fun LyricsPanel(
     doc: LyricsDoc?,
     loading: Boolean,
-    position: State<Long>,
+    positionNow: () -> Long,
+    isPlaying: Boolean,
     showTranslation: Boolean,
     onBack: () -> Unit,
     onSearch: () -> Unit,
@@ -89,7 +106,8 @@ fun LyricsPanel(
 
             current is LyricsDoc.Synced -> SyncedLyrics(
                 lines = current.lines,
-                position = position,
+                positionNow = positionNow,
+                isPlaying = isPlaying,
                 showTranslation = showTranslation,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -107,22 +125,38 @@ fun LyricsPanel(
 /**
  * 逐行滚动的同步歌词。
  *
- * 性能要点（这块最容易写崩）：
+ * 性能与手感要点（这块最容易写崩）：
  *  - 行必须懒加载。LRC 动辄上百行，普通 Column 会把它们全部组合出来；
- *  - 当前行号放在 [derivedStateOf] 里：它只读 [position] 这个 State，进度 tick 只会让派生值
- *    重算一次；算出来的行号没变，就不会通知任何读取它的行失效 ——
- *    于是那 2 次/秒的进度更新碰不到歌词行本身；
- *  - 自动滚动只在行号变化时做一次，用户手动翻歌词时不会被每 500ms 一次的 tick 拽回去。
+ *  - **时间轴用自己的时钟**：上层给的播放位置是 500ms 一次的心跳，直接拿来判定当前行
+ *    最多会晚半秒，而且晚多少取决于行边界落在采样窗口的哪个位置 —— 主观上就是
+ *    "有时慢一点、有时慢很多"。这里按 [LYRICS_TICK_MS] 自己去读"外推后的位置"，误差上限 60ms；
+ *  - 当前行号放在 [derivedStateOf] 里：行号没变时，那十几次/秒的位置读取不会让任何一行歌词失效；
+ *  - 自动滚动只在行号变化时做一次；用户正在手动拖歌词时不抢滚动位置；
+ *    跨行太远时直接跳而不是 animate —— animate 的时长和跨行数成正比，
+ *    从第 2 行滚到第 80 行要一秒多，那段时间歌词明显落后于歌。
  */
 @Composable
 private fun SyncedLyrics(
     lines: List<LyricsLine>,
-    position: State<Long>,
+    positionNow: () -> Long,
+    isPlaying: Boolean,
     showTranslation: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val activeIndex by remember(lines, position) {
-        derivedStateOf { activeLineIndex(lines, position.value) }
+    // 歌词自己的高频时钟：只在播放时走；暂停时位置不再变化，读一次准值就停，不空转
+    val tickingPosition = remember { mutableStateOf(positionNow()) }
+
+    LaunchedEffect(isPlaying, lines) {
+        tickingPosition.value = positionNow()
+        if (!isPlaying) return@LaunchedEffect
+        while (true) {
+            delay(LYRICS_TICK_MS)
+            tickingPosition.value = positionNow()
+        }
+    }
+
+    val activeIndex by remember(lines, tickingPosition) {
+        derivedStateOf { activeLineIndex(lines, tickingPosition.value) }
     }
 
     // 换歌 / 换了另一份歌词时重建列表状态：不能把上一份歌词的滚动位置继承过来
@@ -130,8 +164,11 @@ private fun SyncedLyrics(
 
     // 切换译文会改变每一行的高度（原文下面多一行），当前行会因此偏离中线，
     // 所以把 showTranslation 也作为 key：开/关之后重新居中一次，而不是等下一次换行
-    LaunchedEffect(activeIndex, showTranslation) {
+    LaunchedEffect(activeIndex, showTranslation, lines) {
         if (activeIndex < 0) return@LaunchedEffect
+        // 用户正在手动拖歌词：别把他拽回当前行，等下一次换行再接管
+        if (listState.isScrollInProgress) return@LaunchedEffect
+
         // LaunchedEffect 跑在 layout 之前，第一帧 layoutInfo 还是空的。
         // 等视口真的量出来再滚，否则"刚打开歌词页"那一次居中会静默失败（不滚也不报错）。
         val viewport = snapshotFlow { listState.layoutInfo.viewportSize.height }
@@ -145,14 +182,14 @@ private fun SyncedLyrics(
             ?: info.visibleItemsInfo.takeIf { it.isNotEmpty() }
                 ?.let { visible -> visible.sumOf { it.size } / visible.size }
             ?: 0
+        val centerOffset = if (lineHeight > 0) lineHeight / 2 - viewport / 2 else 0
 
-        if (lineHeight <= 0) {
-            listState.animateScrollToItem(activeIndex)
+        // 距离远就瞬移：动画滚动的时间和跨行数成正比，隔几十行时动画本身就是"歌词慢"
+        val distance = abs(activeIndex - info.firstVisibleItemIndex)
+        if (distance > LYRICS_JUMP_THRESHOLD) {
+            listState.scrollToItem(activeIndex, centerOffset)
         } else {
-            listState.animateScrollToItem(
-                index = activeIndex,
-                scrollOffset = lineHeight / 2 - viewport / 2,
-            )
+            listState.animateScrollToItem(activeIndex, centerOffset)
         }
     }
 
@@ -167,6 +204,26 @@ private fun SyncedLyrics(
             val active = index == activeIndex
             // 空串 / 纯空白也算"没有译文"，否则会多出一行空气把行距撑开
             val translation = line.translation?.takeIf { it.isNotBlank() }
+
+            // 高亮不再是"啪"地换色：颜色走短缓动，缩放走带过冲的弹簧。
+            // 换行时这一行会轻轻"顶"一下再落定 —— 这是歌词区最划算的 Q 弹感，
+            // 而且 graphicsLayer 的缩放不参与布局，不会把邻行挤动。
+            val scheme = MaterialTheme.colorScheme
+            val textColor by animateColorAsState(
+                targetValue = if (active) scheme.primary else scheme.onSurfaceVariant.copy(alpha = 0.55f),
+                animationSpec = Motion.fade(200),
+                label = "lyricColor",
+            )
+            val scale by animateFloatAsState(
+                targetValue = if (active) 1.04f else 1f,
+                animationSpec = Motion.bouncy(),
+                label = "lyricScale",
+            )
+            val scaleModifier = Modifier.graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+
             if (showTranslation && translation != null) {
                 // 原文 + 译文两行：原文保持原来的字号、字重和强调色；
                 // 译文小一号、整体压暗，当前行略微提亮，让"正在唱的那句"连译文一起读得到。
@@ -174,6 +231,7 @@ private fun SyncedLyrics(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(scaleModifier)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
@@ -184,13 +242,7 @@ private fun SyncedLyrics(
                         } else {
                             MaterialTheme.typography.bodyMedium
                         },
-                        // 当前行用强调色，其余行压淡：不用额外的动画/尺寸变化，
-                        // 滚动时也不会因为行高跳动而抖
-                        color = if (active) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                        },
+                        color = textColor,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -199,9 +251,9 @@ private fun SyncedLyrics(
                         text = translation,
                         style = MaterialTheme.typography.bodySmall,
                         color = if (active) {
-                            MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+                            scheme.primary.copy(alpha = 0.72f)
                         } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                            scheme.onSurfaceVariant.copy(alpha = 0.38f)
                         },
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth(),
@@ -215,16 +267,11 @@ private fun SyncedLyrics(
                     } else {
                         MaterialTheme.typography.bodyMedium
                     },
-                    // 当前行用强调色，其余行压淡：不用额外的动画/尺寸变化，
-                    // 滚动时也不会因为行高跳动而抖
-                    color = if (active) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                    },
+                    color = textColor,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
                         .fillMaxWidth()
+                        .then(scaleModifier)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                 )
             }

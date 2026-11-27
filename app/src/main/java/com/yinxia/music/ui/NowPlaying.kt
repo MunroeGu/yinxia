@@ -1,8 +1,14 @@
 package com.yinxia.music.ui
 
 import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
+import com.yinxia.music.ui.theme.Motion
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
@@ -81,6 +87,15 @@ fun NowPlayingContent(
     song: Song,
     isPlaying: Boolean,
     positionMs: Long,
+    /**
+     * 外推后的播放位置（毫秒）。歌词高亮必须用这个，不能用 [positionMs]：
+     * 后者只在播放中每 500ms 更新一次，而 LRC 时间戳精确到 10ms ——
+     * 直接拿它对齐，高亮会最多晚半秒，听起来就像"两个时钟的刻度不一样"。
+     *
+     * 传 lambda 而不是值：歌词面板可以按自己的频率（~60ms）去读，
+     * 不必把整页卷进重组，`positionMs` 仍然留给进度条/时间标签用。
+     */
+    positionNow: () -> Long,
     durationMs: Long,
     shuffleEnabled: Boolean,
     repeatMode: Int,
@@ -113,10 +128,9 @@ fun NowPlayingContent(
     val preferences = remember(context) { LibraryPreferences(context) }
     var showTranslation by remember { mutableStateOf(preferences.showLyricsTranslation) }
 
-    // 播放位置每 500ms 就换一个新值。这里用 rememberUpdatedState 包一层再往下传：
-    // 歌词面板拿到的是同一个 State 实例，可以在自己的 derivedStateOf 里读它，
-    // 于是"进度变了但高亮行没变"的 2 次/秒更新不会波及任何一行歌词（见 LyricsPanel）。
-    val positionState = rememberUpdatedState(positionMs)
+    // 歌词高亮的位置由 [positionNow] 自己高频读取（见 LyricsPanel 里的时钟），
+    // 所以这里不再把 positionMs 包成 State 往下传 —— 那个 State 每 500ms 变一次，
+    // 正是"歌词慢半拍"的来源。
 
     // 唱片角度自己算，不用 rememberInfiniteTransition：后者既不能暂停，
     // 也没法"接着上次的角度转"（重新进入组合会从 0 开始，暂停/继续会直接跳回 0）。
@@ -237,17 +251,27 @@ fun NowPlayingContent(
                 .fillMaxWidth()
                 .weight(1f),
         ) {
-            // 交叉淡入而不是直接替换：两套内容视觉差异很大，硬切会"闪"一下
-            Crossfade(
+            // 淡入 + 轻微放大 + 一点过冲：新内容"Q弹"一下出现。
+            // 之前是纯 Crossfade，切换时像两张图在叠化，没有"翻到下一页"的感觉；
+            // 退场只做短淡出，避免两套内容抢注意力。
+            AnimatedContent(
                 targetState = showLyrics,
-                animationSpec = tween(durationMillis = 280),
+                transitionSpec = {
+                    (
+                        fadeIn(animationSpec = Motion.fade(170)) +
+                            scaleIn(initialScale = 0.93f, animationSpec = Motion.bouncy())
+                        ).togetherWith(
+                        fadeOut(animationSpec = Motion.fade(130)),
+                    )
+                },
                 label = "nowPlayingView",
             ) { lyricsVisible ->
                 if (lyricsVisible) {
                     LyricsPanel(
                         doc = lyricsDoc,
                         loading = lyricsLoading,
-                        position = positionState,
+                        positionNow = positionNow,
+                        isPlaying = isPlaying,
                         showTranslation = showTranslation,
                         onBack = { showLyrics = false },
                         onSearch = { showPicker = true },
@@ -474,7 +498,9 @@ private fun VinylRecord(
     // 唱臂：播放时针头搭在唱片沟槽区（顺时针压向中心方向），暂停时抬起离开盘面
     val armAngle by animateFloatAsState(
         targetValue = if (isPlaying) VINYL_ARM_ENGAGED else VINYL_ARM_LIFTED,
-        animationSpec = tween(durationMillis = 360),
+        // 用弹簧而不是匀速缓动：真唱臂被放下时会"落定—微颤—停住"，
+        // 匀速缓动反而像机械臂。bouncy 的过冲正好模拟那一下
+        animationSpec = Motion.bouncy(),
         label = "vinylArm",
     )
 
