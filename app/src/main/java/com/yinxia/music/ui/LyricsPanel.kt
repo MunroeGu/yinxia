@@ -184,8 +184,11 @@ private fun SyncedLyrics(
             ?: 0
         val centerOffset = if (lineHeight > 0) lineHeight / 2 - viewport / 2 else 0
 
-        // 距离远就瞬移：动画滚动的时间和跨行数成正比，隔几十行时动画本身就是"歌词慢"
-        val distance = abs(activeIndex - info.firstVisibleItemIndex)
+        // 距离远就瞬移：动画滚动的时间和跨行数成正比，隔几十行时动画本身就是"歌词慢"。
+        // 注意 firstVisibleItemIndex 在 LazyListState 上，不在 LazyListLayoutInfo 上 ——
+        // 这里直接从可见项里取，省一次 State 读。
+        val firstVisibleIndex = info.visibleItemsInfo.firstOrNull()?.index ?: activeIndex
+        val distance = abs(activeIndex - firstVisibleIndex)
         if (distance > LYRICS_JUMP_THRESHOLD) {
             listState.scrollToItem(activeIndex, centerOffset)
         } else {
