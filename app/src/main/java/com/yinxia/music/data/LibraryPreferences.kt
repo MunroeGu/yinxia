@@ -135,6 +135,16 @@ class LibraryPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_LYRICS_TRANSLATION, false)
         set(value) { prefs.edit().putBoolean(KEY_LYRICS_TRANSLATION, value).apply() }
 
+    /**
+     * 歌词同步偏移（毫秒）：正数=歌词提前，负数=歌词延后。不同来源的 LRC 常有几百毫秒偏差。
+     *
+     * 上下限 ±3000ms 在写入处夹一次：这是个"微调"旋钮，不是音轨对齐工具；
+     * 万一某次算出个离谱的值（比如存储里被写坏），夹住它比让歌词整段跑掉好。
+     */
+    var lyricsOffsetMs: Int
+        get() = prefs.getInt(KEY_LYRICS_OFFSET, 0)
+        set(value) { prefs.edit().putInt(KEY_LYRICS_OFFSET, value.coerceIn(-3000, 3000)).apply() }
+
     /** 自建歌单。用 JSON 存：数量少、结构简单，不值得为此引入数据库 */
     var playlists: List<Playlist>
         get() {
@@ -231,6 +241,8 @@ class LibraryPreferences(context: Context) {
         const val KEY_DEFAULT_ACCENT = "default_accent_argb"
         const val KEY_SHOW_DETAILS = "show_song_details"
         const val KEY_LYRICS_TRANSLATION = "lyrics_translation"
+        /** 歌词同步偏移（毫秒），见 [LibraryPreferences.lyricsOffsetMs] */
+        const val KEY_LYRICS_OFFSET = "lyrics_offset_ms"
         const val KEY_PLAYLISTS = "playlists"
         const val KEY_QUEUE = "queue_song_ids"
         const val KEY_QUEUE_INDEX = "queue_index"

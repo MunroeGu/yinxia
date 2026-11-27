@@ -55,6 +55,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,6 +69,7 @@ import com.yinxia.music.data.LyricsDoc
 import com.yinxia.music.data.LyricsRepository
 import com.yinxia.music.data.Song
 import com.yinxia.music.util.formatDuration
+import kotlin.math.abs
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -127,6 +130,18 @@ fun NowPlayingContent(
     // 读盘不是响应式的，写盘（apply）也是异步的，两者都靠不住。
     val preferences = remember(context) { LibraryPreferences(context) }
     var showTranslation by remember { mutableStateOf(preferences.showLyricsTranslation) }
+
+    // 歌词同步偏移（毫秒）。网上的 LRC 常有几百毫秒偏差，播放页里用 ±100ms 微调。
+    // 和 showTranslation 一样：进入页面读一次偏好，之后由本地 State 驱动、点击时写回偏好 ——
+    // 读盘不是响应式的、写盘（apply）也是异步的，靠它们都没法"点一下立刻生效"。
+    var lyricsOffset by remember { mutableStateOf(preferences.lyricsOffsetMs) }
+
+    // 点一下 ±100ms，夹在 ±3000ms，并且立刻落盘：下次进播放页/杀进程重进还是这个值
+    val adjustLyricsOffset: (Int) -> Unit = { delta ->
+        val next = (lyricsOffset + delta).coerceIn(-MAX_LYRICS_OFFSET_MS, MAX_LYRICS_OFFSET_MS)
+        lyricsOffset = next
+        preferences.lyricsOffsetMs = next
+    }
 
     // 歌词高亮的位置由 [positionNow] 自己高频读取（见 LyricsPanel 里的时钟），
     // 所以这里不再把 positionMs 包成 State 往下传 —— 那个 State 每 500ms 变一次，
@@ -190,7 +205,7 @@ fun NowPlayingContent(
         // 标题始终停在正中间，不会跟着右边按钮的宽度左右跑
         Box(modifier = Modifier.fillMaxWidth()) {
             // 收起和「原文 / 原文+译文」都留在左边：标题必须永远居中，
-            // 右边只放「重新匹配」。窄屏上如果把两个按钮都塞到右边，midpoint 会和标题撞在一起
+            // 右边只放「重新匹配」。偏移微调另起一行（见下面），不跟标题抢中间这点宽度
             Row(
                 modifier = Modifier.align(Alignment.CenterStart),
                 verticalAlignment = Alignment.CenterVertically,
@@ -246,6 +261,48 @@ fun NowPlayingContent(
             }
         }
 
+        // 歌词偏移微调：只在歌词模式出现，**单独一行**、右对齐，紧贴在「重新匹配」下方。
+        // 为什么不并进上面那排：两个 TextButton 各有 58dp 的最小宽度，加上「重新匹配」
+        // 约 190dp；在 360~412dp 的机器上那排按钮会直接盖住居中的标题
+        // （标题只占中间二十来 dp）。独占一行后宽度永远够用，标题也不必为它让位。
+        if (showLyrics) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val offsetHint = stringResource(R.string.lyrics_offset_hint)
+                TextButton(
+                    onClick = { adjustLyricsOffset(-LYRICS_OFFSET_STEP_MS) },
+                    contentPadding = PaddingValues(horizontal = 6.dp),
+                    modifier = Modifier.semantics { contentDescription = offsetHint },
+                ) {
+                    Text(
+                        text = stringResource(R.string.lyrics_offset_minus),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+                // 只在非零时显示当前偏移：0 的时候再摆一个「+0.0s」纯粹是噪音
+                if (lyricsOffset != 0) {
+                    Text(
+                        text = lyricsOffsetLabel(lyricsOffset),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                TextButton(
+                    onClick = { adjustLyricsOffset(LYRICS_OFFSET_STEP_MS) },
+                    contentPadding = PaddingValues(horizontal = 6.dp),
+                    modifier = Modifier.semantics { contentDescription = offsetHint },
+                ) {
+                    Text(
+                        text = stringResource(R.string.lyrics_offset_plus),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -273,6 +330,7 @@ fun NowPlayingContent(
                         positionNow = positionNow,
                         isPlaying = isPlaying,
                         showTranslation = showTranslation,
+                        offsetMs = lyricsOffset,
                         onBack = { showLyrics = false },
                         onSearch = { showPicker = true },
                         modifier = Modifier.fillMaxSize(),
@@ -616,3 +674,26 @@ private const val CENTER_HOLE_RADIUS = 0.055f
  */
 private const val VINYL_ARM_ENGAGED = 10f
 private const val VINYL_ARM_LIFTED = -20f
+
+/**
+ * 歌词偏移每次调整的步长（毫秒）。
+ *
+ * 100ms 是"能明显听出踩点对上了、又不至于一下子冲过头"的最小档：
+ * 偏差动辄几百毫秒，50ms 的档要连点十几下才追得上，用起来很烦。
+ */
+private const val LYRICS_OFFSET_STEP_MS = 100
+
+/** 歌词偏移的上下限（毫秒）。±3s 足够覆盖来源偏差；再大就不是"微调"了 */
+private const val MAX_LYRICS_OFFSET_MS = 3000
+
+/**
+ * 偏移量的显示文本（如 −200 → "−0.2s"、100 → "+0.1s"）。
+ *
+ * 用整数运算自己拼，不经过 String.format / 浮点：小数点符号跟着系统 Locale 变
+ * （有些区域写成逗号），浮点还会把 0.2 显示成 0.19999…。步长固定 100ms，整数除法精确。
+ */
+private fun lyricsOffsetLabel(offsetMs: Int): String {
+    val tenths = abs(offsetMs) / 100
+    val sign = if (offsetMs < 0) "−" else "+"
+    return "$sign${tenths / 10}.${tenths % 10}s"
+}

@@ -67,6 +67,10 @@ private const val LYRICS_JUMP_THRESHOLD = 4
  *
  * [showTranslation] 控制同步歌词的「原文 + 译文」双行显示：打开且当前文档里确实有译文时，
  * 每行原文下面多一行更小更淡的译文；关掉或没有译文时，和以前一样一行一条。
+ *
+ * [offsetMs] 是用户可调的歌词同步偏移（毫秒，正数=歌词提前 / 负数=歌词延后）。
+ * 网上的 LRC 时间戳常有几百毫秒偏差，这个值直接加在播放位置上算当前行；
+ * 只影响"哪一行算当前行与滚动"，不动 [positionNow] 的时钟本身。
  */
 @Composable
 fun LyricsPanel(
@@ -75,6 +79,7 @@ fun LyricsPanel(
     positionNow: () -> Long,
     isPlaying: Boolean,
     showTranslation: Boolean,
+    offsetMs: Int,
     onBack: () -> Unit,
     onSearch: () -> Unit,
     modifier: Modifier = Modifier,
@@ -109,6 +114,7 @@ fun LyricsPanel(
                 positionNow = positionNow,
                 isPlaying = isPlaying,
                 showTranslation = showTranslation,
+                offsetMs = offsetMs,
                 modifier = Modifier.fillMaxSize(),
             )
 
@@ -141,6 +147,8 @@ private fun SyncedLyrics(
     positionNow: () -> Long,
     isPlaying: Boolean,
     showTranslation: Boolean,
+    /** 歌词同步偏移（毫秒）：正数=歌词提前，负数=歌词延后。见 [LyricsPanel] 的参数说明 */
+    offsetMs: Int,
     modifier: Modifier = Modifier,
 ) {
     // 歌词自己的高频时钟：只在播放时走；暂停时位置不再变化，读一次准值就停，不空转
@@ -155,8 +163,12 @@ private fun SyncedLyrics(
         }
     }
 
-    val activeIndex by remember(lines, tickingPosition) {
-        derivedStateOf { activeLineIndex(lines, tickingPosition.value) }
+    // 偏移直接加在"播放位置"上再算行号：+100ms 就是"把整份歌词提前 100ms"，
+    // -100ms 就是延后。只影响行号判定/滚动，tickingPosition 这个时钟本身不动。
+    // offsetMs 必须进 remember 的 key：derivedStateOf 只在自己读到的 State 变化时重算，
+    // 光把新参数捕获进旧 lambda 不会让它失效 —— 那样点「＋」之后歌词会纹丝不动。
+    val activeIndex by remember(lines, tickingPosition, offsetMs) {
+        derivedStateOf { activeLineIndex(lines, tickingPosition.value + offsetMs) }
     }
 
     // 换歌 / 换了另一份歌词时重建列表状态：不能把上一份歌词的滚动位置继承过来
@@ -184,16 +196,29 @@ private fun SyncedLyrics(
             ?: 0
         val centerOffset = if (lineHeight > 0) lineHeight / 2 - viewport / 2 else 0
 
-        // 距离远就瞬移：动画滚动的时间和跨行数成正比，隔几十行时动画本身就是"歌词慢"。
-        // 注意 firstVisibleItemIndex 在 LazyListState 上，不在 LazyListLayoutInfo 上 ——
-        // 这里直接从可见项里取，省一次 State 读。
-        val firstVisibleIndex = info.visibleItemsInfo.firstOrNull()?.index ?: activeIndex
-        val distance = abs(activeIndex - firstVisibleIndex)
-        if (distance > LYRICS_JUMP_THRESHOLD) {
-            listState.scrollToItem(activeIndex, centerOffset)
-        } else {
-            listState.animateScrollToItem(activeIndex, centerOffset)
+        // —— 只在"当前行快要离开中线"时才滚动 ——
+        // 每换一行就把列表微调一次，整片歌词会一直在"呼吸"，看着又抖又累 ——
+        // 这也是之前滚动动效难受的另一半原因（不只是动画时长）。
+        // 主流播放器的做法：中间留一条约 1/3 视口高的"舒适带"，当前行在带内完全不动列表，
+        // 快出带时才平滑送回中央。于是滚动是"偶尔整段走一下"，而不是每行抖一下。
+        val activeInfo = info.visibleItemsInfo.firstOrNull { it.index == activeIndex }
+        if (activeInfo != null) {
+            val activeCenter = activeInfo.offset + activeInfo.size / 2f
+            val viewportCenter = (info.viewportStartOffset + info.viewportEndOffset) / 2f
+            val comfortableHalf = viewport * 0.18f
+            if (abs(activeCenter - viewportCenter) <= comfortableHalf) return@LaunchedEffect
         }
+
+        // 不论远近都用动画，但把时长钉死。
+        //
+        // 之前"跨得远就瞬移"是错的：在歌词里瞬移非常刺眼（用户反馈"滚动动效太糟糕"）；
+        // 而 animateScrollToItem 的默认时长随距离增长，跨几十行要一秒多（又变成"追不上歌"）。
+        // 固定 240ms 两头都解决：始终平滑，且永远在眨眼间到位。
+        listState.animateScrollToItem(
+            index = activeIndex,
+            scrollOffset = centerOffset,
+            animationSpec = Motion.fade(durationMillis = 240),
+        )
     }
 
     LazyColumn(
@@ -208,24 +233,13 @@ private fun SyncedLyrics(
             // 空串 / 纯空白也算"没有译文"，否则会多出一行空气把行距撑开
             val translation = line.translation?.takeIf { it.isNotBlank() }
 
-            // 高亮不再是"啪"地换色：颜色走短缓动，缩放走带过冲的弹簧。
-            // 换行时这一行会轻轻"顶"一下再落定 —— 这是歌词区最划算的 Q 弹感，
-            // 而且 graphicsLayer 的缩放不参与布局，不会把邻行挤动。
+            // 只做颜色渐变，不做缩放：逐行缩放在滚动时会让整片文字"呼吸"、视觉更乱
             val scheme = MaterialTheme.colorScheme
             val textColor by animateColorAsState(
                 targetValue = if (active) scheme.primary else scheme.onSurfaceVariant.copy(alpha = 0.55f),
                 animationSpec = Motion.fade(200),
                 label = "lyricColor",
             )
-            val scale by animateFloatAsState(
-                targetValue = if (active) 1.04f else 1f,
-                animationSpec = Motion.bouncy(),
-                label = "lyricScale",
-            )
-            val scaleModifier = Modifier.graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
 
             if (showTranslation && translation != null) {
                 // 原文 + 译文两行：原文保持原来的字号、字重和强调色；
@@ -234,7 +248,6 @@ private fun SyncedLyrics(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .then(scaleModifier)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
@@ -274,7 +287,6 @@ private fun SyncedLyrics(
                     textAlign = TextAlign.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .then(scaleModifier)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                 )
             }

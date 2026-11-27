@@ -583,16 +583,28 @@ private fun YinxiaAppContent(
     if (showNowPlaying && currentSong != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val scope = rememberCoroutineScope()
-        // 先播收起动画，动画结束再真正移出组合，避免"啪"地一下消失
+        // 先播收起动画，动画结束再真正移出组合，避免"啪"地一下消失。
+        // 判断 isVisible 再关：hide() 被再次打断（比如期间又滑上来）时不要误关。
         val closeSheet: () -> Unit = {
-            scope.launch { sheetState.hide() }.invokeOnCompletion { showNowPlaying = false }
+            scope.launch { sheetState.hide() }.invokeOnCompletion {
+                if (!sheetState.isVisible) showNowPlaying = false
+            }
         }
 
         ModalBottomSheet(
-            onDismissRequest = { showNowPlaying = false },
+            // 下滑 / 点外部：正常情况下手势自己走完了 hide 动画，这里再 hide() 是空操作，
+            // 只会立刻满足 isVisible == false 并关闭；但若某个系统路径（部分版本的返回键
+            // 会直接走对话框的 onDismissRequest）绕过动画，这里也仍然会把动画补出来。
+            // 两条路径都只置一次 false，不会重复关闭。
+            onDismissRequest = closeSheet,
             sheetState = sheetState,
             containerColor = MaterialTheme.colorScheme.surface,
         ) {
+            // 返回键 + 侧滑边缘返回手势：先播完 sheet 自己的收起动画，再移出组合。
+            // 之前这里没人接管返回，系统返回直接走 onDismissRequest → showNowPlaying = false，
+            // 整个 sheet 连同一整页内容一帧内被销毁，所以"下滑关闭很顺、返回手势却生硬地消失"。
+            // 现在按下返回相当于替用户手动滑下去：hide() 是同一段动画，播完才真正关闭。
+            BackHandler(enabled = true) { closeSheet() }
             NowPlayingContent(
                 song = currentSong,
                 isPlaying = playback.isPlaying,

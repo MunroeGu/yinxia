@@ -115,4 +115,8 @@
     <string name="lyrics_plain_badge">纯文本</string>
     <string name="lyrics_current">当前使用</string>
     <string name="lyrics_save_failed">歌词保存失败，下次进来可能需要重新选择</string>
+    <!-- 歌词同步偏移微调：档位标签本身就是按钮文字，hint 用作无障碍说明 -->
+    <string name="lyrics_offset_minus">−0.1s</string>
+    <string name="lyrics_offset_plus">＋0.1s</string>
+    <string name="lyrics_offset_hint">歌词偏慢/偏快时用它微调</string>
 </resources>
