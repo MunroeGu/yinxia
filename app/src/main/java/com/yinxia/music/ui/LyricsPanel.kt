@@ -2,9 +2,7 @@ package com.yinxia.music.ui
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -46,7 +44,6 @@ import com.yinxia.music.data.LyricsLine
 import com.yinxia.music.ui.theme.Motion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlin.math.abs
 
 /** 歌词时钟的刷新间隔（毫秒）。60ms ≈ 16 次/秒：误差上限 60ms，肉眼分辨不出来，代价也可以忽略 */
 private const val LYRICS_TICK_MS = 60L
@@ -140,10 +137,12 @@ fun LyricsPanel(
  *    最多会晚半秒，而且晚多少取决于行边界落在采样窗口的哪个位置 —— 主观上就是
  *    "有时慢一点、有时慢很多"。这里按 [LYRICS_TICK_MS] 自己去读"外推后的位置"，误差上限 60ms；
  *  - 当前行号放在 [derivedStateOf] 里：行号没变时，那十几次/秒的位置读取不会让任何一行歌词失效；
- *  - 自动滚动只在行号变化时做一次；用户正在手动拖歌词时不抢滚动位置；
- *  - 滚动分两条路：目标行已在屏上时按"像素距离"做固定 320ms 的动画
- *    （animateScrollToItem 的时长随距离增长，120Hz 下每帧要跨好几行，看着就是飞 + 掉帧）；
- *    目标行不在屏上时才退回 animateScrollToItem —— 那种情况要跨过大量尚未组合的行。
+ *  - **每换一行都滚**：把新行送回视口垂直中线。这里以前有一条 ±18% 视口的"舒适带"，
+ *    当前行在带内就完全不动列表，结果列表隔一行才动一次 —— 用户明确要求回到"每行都滚"，
+ *    所以整条舒适带删掉了，只保留"用户正在拖歌词时不抢位置"；
+ *  - 滚动分两条路：目标行已在屏上时按"像素距离"用弹簧滚（[Motion.scroll]，滚一行约
+ *    0.37~0.40s，越接近目标越慢、尾巴是软的）；目标行不在屏上时才退回 animateScrollToItem ——
+ *    那种情况要跨过大量尚未组合的行，屏上没有它的像素位置可算。
  */
 @Composable
 private fun SyncedLyrics(
@@ -178,6 +177,10 @@ private fun SyncedLyrics(
     // 换歌 / 换了另一份歌词时重建列表状态：不能把上一份歌词的滚动位置继承过来
     val listState = remember(lines) { LazyListState() }
 
+    // 换一行就把新行送回中线 —— **每一行都滚**。
+    // 这里以前有一条"舒适带"：当前行在视口中线 ±18% 视口高以内就不动列表。
+    // 那样列表隔一行才动一次（用户说的"只有第二行才滚"），虽然看着不抖，但和歌词的推进
+    // 脱节了；现在整条带删掉，改为每行都滚，抖不抖交给弹簧的落定曲线去解决。
     // 切换译文会改变每一行的高度（原文下面多一行），当前行会因此偏离中线，
     // 所以把 showTranslation 也作为 key：开/关之后重新居中一次，而不是等下一次换行
     LaunchedEffect(activeIndex, showTranslation, lines) {
@@ -200,33 +203,29 @@ private fun SyncedLyrics(
             ?: 0
         val centerOffset = if (lineHeight > 0) lineHeight / 2 - viewport / 2 else 0
 
-        // —— 只在"当前行快要离开中线"时才滚动 ——
-        // 每换一行就把列表微调一次，整片歌词会一直在"呼吸"，看着又抖又累 ——
-        // 这也是之前滚动动效难受的另一半原因（不只是动画时长）。
-        // 主流播放器的做法：中间留一条约 1/3 视口高的"舒适带"，当前行在带内完全不动列表，
-        // 快出带时才平滑送回中央。于是滚动是"偶尔整段走一下"，而不是每行抖一下。
         val activeInfo = info.visibleItemsInfo.firstOrNull { it.index == activeIndex }
         if (activeInfo != null) {
-            val viewportCenter = (info.viewportStartOffset + info.viewportEndOffset) / 2f
-            val activeCenter = activeInfo.offset + activeInfo.size / 2f
-            val comfortableHalf = viewport * 0.18f
-            if (abs(activeCenter - viewportCenter) <= comfortableHalf) return@LaunchedEffect
-
-            // —— 目标行已经上屏：按像素滚，时长钉死 ——
+            // —— 目标行已经上屏：按像素滚，弹簧落定 ——
             //
             // animateScrollToItem 的签名只有 index / scrollOffset，没有 animationSpec，
             // 动画时长跟距离成正比；它还很可能在一帧里跨过好几行，120Hz 下每帧都要重新
             // 组合一批行 —— 主观上就是"歌词刷地飞过去、还掉帧"。
             //
             // 改成像素驱动：先算出"行中心 → 视口中心"还差多少像素（delta），
-            // 再把这段距离均摊到固定的 320ms 里，每帧只滚一小步。
+            // 再让这段距离用 Motion.scroll()（阻尼 0.9 / 刚度 260 的弹簧）走完。
+            // 比原来的 320ms tween 慢一档，但不是"拖"：弹簧的速度和剩余距离成正比，
+            // 前段快、末段慢慢蹭进中线，正好是 iOS 那种"滑到位"的观感。
+            // 换行太密时（前一次还没落定又换行），LaunchedEffect 会取消上一段动画、
+            // 按新行重新算 delta —— delta 是从当前实际位置量的，所以误差不会累积。
             //
             // 坐标系：item.offset 向下变大；viewportStart/EndOffset 是同一坐标系里的视口边界；
             // ScrollScope.scrollBy 正数 = 向列表"前方"滚（内容上移、item.offset 变小）。
             // 所以 delta > 0（行中心在视口中心下方）要滚 +delta，把它往上送到中心；
             // delta < 0（行中心在上方）也滚 +delta（即负数），把它往下送回中心。
-            // 每帧只滚 delta * 本帧进度增量，累计起来正好是 delta。
-            val delta = activeCenter - viewportCenter
+            // 每帧只滚 (本帧值 - 上一帧值)，累计起来正好是 delta。
+            val viewportCenter = (info.viewportStartOffset + info.viewportEndOffset) / 2f
+            val delta = activeInfo.offset + activeInfo.size / 2f - viewportCenter
+
             // 外面这层 scroll {} 是必须的：Animatable.animateTo 的回调不是 suspend lambda，
             // 里面调不了挂起的 ScrollableState.scrollBy；而 scroll {} 的接收者 ScrollScope
             // 有一个同名的**非挂起** scrollBy —— foundation 自己实现 animateScrollBy 用的
@@ -236,13 +235,10 @@ private fun SyncedLyrics(
                 val scrollScope = this
                 var last = 0f
                 Animatable(0f).animateTo(
-                    targetValue = 1f,
-                    animationSpec = tween<Float>(
-                        durationMillis = 320,
-                        easing = FastOutSlowInEasing,
-                    ),
+                    targetValue = delta,
+                    animationSpec = Motion.scroll(),
                 ) {
-                    scrollScope.scrollBy(delta * (value - last))
+                    scrollScope.scrollBy(value - last)
                     last = value
                 }
             }

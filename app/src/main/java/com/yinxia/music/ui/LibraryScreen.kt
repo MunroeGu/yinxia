@@ -50,6 +50,7 @@ import androidx.compose.ui.zIndex
 import com.yinxia.music.R
 import com.yinxia.music.data.ArtworkLoader
 import com.yinxia.music.data.Song
+import com.yinxia.music.ui.theme.Motion
 import com.yinxia.music.util.formatDuration
 import com.yinxia.music.util.songDetailLines
 import kotlinx.coroutines.delay
@@ -256,6 +257,17 @@ fun LibraryScreen(
             val isDragging = sorting && draggingKey == song.id
 
             SongRow(
+                // 行的出现/消失/换位交给 foundation 的 animateItem：
+                //  - fadeIn/fadeOut 用缓动（透明度套弹簧会过冲成闪烁）；
+                //  - placement 用 Motion.placement()（带 1px 可见阈值的弹簧）。
+                //    placementSpec 只对"正在被拖的那一行"关掉：它此刻的位置由手指
+                //    （dragOffsetY）决定，再叠一层换位动画就会被拉开、离开手指。
+                //    别的行照常动画，所以换位时其他行是滑过去的，不会瞬移。
+                modifier = Modifier.animateItem(
+                    fadeInSpec = Motion.fade<Float>(180),
+                    placementSpec = if (isDragging) null else Motion.placement(),
+                    fadeOutSpec = Motion.fade<Float>(140),
+                ),
                 song = song,
                 isCurrent = song.id == currentSongId,
                 isPlaying = isPlaying && song.id == currentSongId,
@@ -329,6 +341,10 @@ private fun SongRow(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     dragModifier: Modifier,
+    // 列表项的动画 modifier（Modifier.animateItem）由 itemsIndexed 的 LazyItemScope 传进来。
+    // 必须是这一行**根节点**上的 modifier：animateItem 是一个 ParentDataModifierNode，
+    // foundation 通过"这一项的父数据"找到它的 fade/placement spec，挂在内层不生效。
+    modifier: Modifier = Modifier,
 ) {
     val accent = MaterialTheme.colorScheme.primary
     val rowColor = when {
@@ -338,7 +354,7 @@ private fun SongRow(
     }
 
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .zIndex(if (isDragging) 1f else 0f)
             .graphicsLayer { translationY = dragOffsetY }

@@ -2,6 +2,7 @@ package com.yinxia.music.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,6 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
@@ -28,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import com.yinxia.music.R
 import com.yinxia.music.data.ArtworkLoader
 import com.yinxia.music.data.Song
+import com.yinxia.music.ui.theme.pressScale
 
 /**
  * 底部迷你播放条：点一下展开全屏播放页。
@@ -98,7 +101,14 @@ fun MiniPlayer(
                     )
                 }
 
-                IconButton(onClick = onTogglePlay) {
+                // 只给播放键加按下缩放：这颗是这一排里唯一的主操作，
+                // 而且是 mini 条上最常点的位置；下一条（next）保持原样，不喧宾夺主
+                val playInteraction = remember { MutableInteractionSource() }
+                IconButton(
+                    onClick = onTogglePlay,
+                    modifier = Modifier.pressScale(playInteraction),
+                    interactionSource = playInteraction,
+                ) {
                     Icon(
                         painter = painterResource(
                             if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play,

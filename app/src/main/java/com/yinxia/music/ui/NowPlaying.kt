@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.togetherWith
 import com.yinxia.music.ui.theme.Motion
+import com.yinxia.music.ui.theme.pressScale
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
@@ -151,9 +152,13 @@ fun NowPlayingContent(
     // 也没法"接着上次的角度转"（重新进入组合会从 0 开始，暂停/继续会直接跳回 0）。
     // 这里只在播放时推进，暂停时协程直接退出，角度停在原处；继续播放从同一角度接着转。
     // 状态提到 Crossfade 外面（就在这个函数里）持有，所以切到歌词页再切回来角度也不会重置。
+    //
+    // showLyrics 必须进 key：歌词页盖住唱片时唱片根本不可见，但循环还在每帧写 vinylAngle、
+    // 让那一层失效 —— 用户报的"动画期间掉帧"有一部分就是它。停掉不丢角度：
+    // 角度存在 effect 外面的 vinylAngle 里，协程退出时它停在原处，切回封面从同一角度接着转。
     val vinylAngle = remember { mutableStateOf(0f) }
-    LaunchedEffect(isPlaying) {
-        if (!isPlaying) return@LaunchedEffect
+    LaunchedEffect(isPlaying, showLyrics) {
+        if (!isPlaying || showLyrics) return@LaunchedEffect
         var lastFrameNs = 0L
         while (isActive) {
             withFrameNanos { frameNs ->
@@ -398,6 +403,12 @@ fun NowPlayingContent(
 
         Spacer(Modifier.height(16.dp))
 
+        // 三个主运输键各自一个 InteractionSource：pressScale 靠它拿"按下"状态，
+        // 同一个 source 也传给按钮本身，所以水波纹和按下缩放用的是同一份交互流
+        val prevInteraction = remember { MutableInteractionSource() }
+        val playInteraction = remember { MutableInteractionSource() }
+        val nextInteraction = remember { MutableInteractionSource() }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -415,7 +426,13 @@ fun NowPlayingContent(
                 )
             }
 
-            IconButton(onClick = onPrevious, modifier = Modifier.size(56.dp)) {
+            IconButton(
+                onClick = onPrevious,
+                modifier = Modifier
+                    .size(56.dp)
+                    .pressScale(prevInteraction),
+                interactionSource = prevInteraction,
+            ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_skip_previous),
                     contentDescription = stringResource(R.string.action_previous),
@@ -423,7 +440,13 @@ fun NowPlayingContent(
                 )
             }
 
-            FilledIconButton(onClick = onTogglePlay, modifier = Modifier.size(72.dp)) {
+            FilledIconButton(
+                onClick = onTogglePlay,
+                modifier = Modifier
+                    .size(72.dp)
+                    .pressScale(playInteraction),
+                interactionSource = playInteraction,
+            ) {
                 Icon(
                     painter = painterResource(
                         if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play,
@@ -435,7 +458,13 @@ fun NowPlayingContent(
                 )
             }
 
-            IconButton(onClick = onNext, modifier = Modifier.size(56.dp)) {
+            IconButton(
+                onClick = onNext,
+                modifier = Modifier
+                    .size(56.dp)
+                    .pressScale(nextInteraction),
+                interactionSource = nextInteraction,
+            ) {
                 Icon(
                     painter = painterResource(R.drawable.ic_skip_next),
                     contentDescription = stringResource(R.string.action_next),
