@@ -1,7 +1,10 @@
 package com.yinxia.music.ui
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -138,8 +141,9 @@ fun LyricsPanel(
  *    "有时慢一点、有时慢很多"。这里按 [LYRICS_TICK_MS] 自己去读"外推后的位置"，误差上限 60ms；
  *  - 当前行号放在 [derivedStateOf] 里：行号没变时，那十几次/秒的位置读取不会让任何一行歌词失效；
  *  - 自动滚动只在行号变化时做一次；用户正在手动拖歌词时不抢滚动位置；
- *    跨行太远时直接跳而不是 animate —— animate 的时长和跨行数成正比，
- *    从第 2 行滚到第 80 行要一秒多，那段时间歌词明显落后于歌。
+ *  - 滚动分两条路：目标行已在屏上时按"像素距离"做固定 320ms 的动画
+ *    （animateScrollToItem 的时长随距离增长，120Hz 下每帧要跨好几行，看着就是飞 + 掉帧）；
+ *    目标行不在屏上时才退回 animateScrollToItem —— 那种情况要跨过大量尚未组合的行。
  */
 @Composable
 private fun SyncedLyrics(
@@ -203,25 +207,54 @@ private fun SyncedLyrics(
         // 快出带时才平滑送回中央。于是滚动是"偶尔整段走一下"，而不是每行抖一下。
         val activeInfo = info.visibleItemsInfo.firstOrNull { it.index == activeIndex }
         if (activeInfo != null) {
-            val activeCenter = activeInfo.offset + activeInfo.size / 2f
             val viewportCenter = (info.viewportStartOffset + info.viewportEndOffset) / 2f
+            val activeCenter = activeInfo.offset + activeInfo.size / 2f
             val comfortableHalf = viewport * 0.18f
             if (abs(activeCenter - viewportCenter) <= comfortableHalf) return@LaunchedEffect
-        }
 
-        // 不论远近都用动画，但把时长钉死。
-        //
-        // 之前"跨得远就瞬移"是错的：在歌词里瞬移非常刺眼（用户反馈"滚动动效太糟糕"）；
-        // 而 animateScrollToItem 的默认时长随距离增长，跨几十行要一秒多（又变成"追不上歌"）。
-        // 固定 240ms 两头都解决：始终平滑，且永远在眨眼间到位。
-        // 注意：animateScrollToItem 只有 index / scrollOffset 两个参数，**没有 animationSpec**
-        // （这个 Compose 版本的签名就是这样，别按记忆加时长参数）。
-        // 也正因为有了上面的"舒适带"，每次最多只跨两三行，默认动画本来就短 ——
-        // 不需要、也没法自己去控制时长。
-        listState.animateScrollToItem(
-            index = activeIndex,
-            scrollOffset = centerOffset,
-        )
+            // —— 目标行已经上屏：按像素滚，时长钉死 ——
+            //
+            // animateScrollToItem 的签名只有 index / scrollOffset，没有 animationSpec，
+            // 动画时长跟距离成正比；它还很可能在一帧里跨过好几行，120Hz 下每帧都要重新
+            // 组合一批行 —— 主观上就是"歌词刷地飞过去、还掉帧"。
+            //
+            // 改成像素驱动：先算出"行中心 → 视口中心"还差多少像素（delta），
+            // 再把这段距离均摊到固定的 320ms 里，每帧只滚一小步。
+            //
+            // 坐标系：item.offset 向下变大；viewportStart/EndOffset 是同一坐标系里的视口边界；
+            // ScrollScope.scrollBy 正数 = 向列表"前方"滚（内容上移、item.offset 变小）。
+            // 所以 delta > 0（行中心在视口中心下方）要滚 +delta，把它往上送到中心；
+            // delta < 0（行中心在上方）也滚 +delta（即负数），把它往下送回中心。
+            // 每帧只滚 delta * 本帧进度增量，累计起来正好是 delta。
+            val delta = activeCenter - viewportCenter
+            // 外面这层 scroll {} 是必须的：Animatable.animateTo 的回调不是 suspend lambda，
+            // 里面调不了挂起的 ScrollableState.scrollBy；而 scroll {} 的接收者 ScrollScope
+            // 有一个同名的**非挂起** scrollBy —— foundation 自己实现 animateScrollBy 用的
+            // 就是这个写法（scroll { animate(...) { scrollBy(...) } }）。
+            listState.scroll {
+                // ScrollScope：非挂起的 scrollBy 从这里来
+                val scrollScope = this
+                var last = 0f
+                Animatable(0f).animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween<Float>(
+                        durationMillis = 320,
+                        easing = FastOutSlowInEasing,
+                    ),
+                ) {
+                    scrollScope.scrollBy(delta * (value - last))
+                    last = value
+                }
+            }
+        } else {
+            // —— 目标行还没上屏：只能按行滚 ——
+            // 首次打开歌词、或者播放位置一次跨了很多行时，屏上没有它的像素位置可算；
+            // 这条路径要跨过大量尚未组合的行，交给框架的 animateScrollToItem 兜底。
+            listState.animateScrollToItem(
+                index = activeIndex,
+                scrollOffset = centerOffset,
+            )
+        }
     }
 
     LazyColumn(

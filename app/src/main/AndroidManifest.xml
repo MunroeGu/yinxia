@@ -20,8 +20,16 @@
     <!-- 歌词要联网搜索（MediaStore/播放都是本地的，之前从来不需要网络） -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!--
+      预测性返回（predictive back，Android 13 / API 33 起）：打开后返回手势/返回键走
+      OnBackInvokedCallback，系统只对当前页面/返回栈做动画，不再走"整个窗口退场"的老路径。
+      播放页自己接管返回（先播完 sheet 的收起动画再关闭），这样就不会和系统那层全屏退场动画
+      叠在一起（两边同时动 = 又乱又像掉帧）。
+      targetSdk 36 在 Android 16+ 上本来就默认启用；显式写 true 也能覆盖 Android 13–15 的设备。
+    -->
     <application
         android:allowBackup="true"
+        android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"

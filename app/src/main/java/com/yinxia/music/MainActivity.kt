@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.Settings
+import android.view.Display
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
@@ -59,6 +60,24 @@ class MainActivity : ComponentActivity() {
         // 内容延伸到状态栏/导航栏底下，由 Compose 的 Scaffold 负责避开
         WindowCompat.setDecorFitsSystemWindows(window, false)
         permissionGranted.value = hasAudioPermission()
+
+        // 让窗口跑在屏幕支持的最高刷新率上（有些 ROM 默认把应用按 60Hz 跑）。
+        // 用 preferredRefreshRate 而不是任何"锁帧"手段：它只是偏好，系统仍然可以按功耗策略降频。
+        // 120Hz 机型上，如果窗口被按 60Hz 合成，歌词滚动/侧滑这类位移每帧的步长就会翻倍，
+        // 看起来正是"掉帧"。
+        @Suppress("DEPRECATION") // defaultDisplay 自 API 30 起废弃；minSdk 26 仍需要它做回退
+        val activityDisplay: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            this.display
+        } else {
+            windowManager.defaultDisplay
+        }
+        val maxRefreshRate = activityDisplay
+            ?.supportedModes
+            ?.maxOfOrNull { mode -> mode.refreshRate }
+            ?: 0f
+        if (maxRefreshRate > 0f) {
+            window.attributes = window.attributes.apply { preferredRefreshRate = maxRefreshRate }
+        }
 
         setContent {
             YinxiaTheme {
