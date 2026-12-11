@@ -43,6 +43,14 @@ data class LibraryUiState(
     val folders: List<FolderEntry> = emptyList(),
     val query: String = "",
     val loading: Boolean = true,
+    /**
+     * 是否正在真正扫盘（查 MediaStore）。
+     *
+     * 和 [loading] 不是一回事：[loading] 只在"列表还没有任何内容可显示"时为 true，
+     * 一旦缓存或上一次扫描把歌单画出来就变回 false —— 而下拉刷新只出现在列表**已经有
+     * 内容**的时候，所以刷新指示器必须看这个字段，否则它永远不会亮。
+     */
+    val scanning: Boolean = false,
     val sortMode: SortMode = SortMode.TITLE,
     val sortAscending: Boolean = true,
     /**
@@ -144,16 +152,42 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var cachePublishJob: Job? = null
 
     /**
-     * 冷启动的缓存里那份媒体库指纹。只对"进程起来后的第一次扫描"有意义，读过就清掉。
-     * 和当前指纹一致时，缓存就是权威数据，可以直接跳过整段扫描（FIX 5）。
+     * 冷启动的缓存里那份媒体库指纹。用户主动扫描时和当前指纹比较，
+     * 一致就跳过扫描（FIX 5）。
+     *
+     * 冷启动那条"缓存已经画好了"的早退路径**不**消费它：留着给用户下一次手动扫描，
+     * 那时媒体库要是没变就能秒回。删歌之后会被显式清掉（那时必须真扫）。
      */
     private var cachedFingerprint: MediaStoreFingerprint? = null
 
     /**
-     * 冷启动时是否真的用缓存把列表画到了屏幕上。只对第一次扫描有意义，读过就清掉 ——
-     * 删除歌曲后重新扫描时列表本来就在屏幕上，不该再为"给滚动让路"多等 1.5 秒。
+     * 冷启动时是否真的用缓存把列表画到了屏幕上。只对进程起来后的第一次加载有意义，
+     * 读过就清掉。
      */
     private var publishedFromCacheAtStart = false
+
+    /**
+     * 冷启动恢复「上次停留在哪个歌单」只做一次。
+     *
+     * 恢复之后，扫描结束、歌单增删、用户点击都会正常改写 [LibraryUiState.activePlaylistId]；
+     * 这个标记保证启动时那份旧偏好不会在之后被重新套用一遍（否则用户切到别的歌单后
+     * 一扫描，列表又跳回上次停的那个）。
+     */
+    private var activePlaylistRestored = false
+
+    /**
+     * 最近一次从列表收到、还没（或刚）落盘的首项下标/偏移。
+     *
+     * [rememberListPosition] 每次滚动都会更新它；[onCleared] 用它做最后一次 best-effort
+     * 写入 —— 防抖任务很可能还没等到 400ms 就被取消了。
+     * 初值取偏好里的当前值，这样即使一次回调都没收到就 onCleared，也只是原样写回，
+     * 不会把磁盘上已有的落点覆盖成 0。
+     */
+    private var pendingListFirstVisibleIndex = preferences.listFirstVisibleIndex
+    private var pendingListFirstVisibleOffset = preferences.listFirstVisibleScrollOffset
+
+    /** 列表落点的防抖落盘任务：滚动停下来 400ms 后才真正写 SharedPreferences */
+    private var listPositionPersistJob: Job? = null
 
     private val _library = MutableStateFlow(
         LibraryUiState(
@@ -176,6 +210,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val pendingDelete: StateFlow<List<Song>> = _pendingDelete.asStateFlow()
 
     init {
+        // 先把上次停留的歌单恢复出来（只做一次），再发布缓存。
+        // recompute() 依赖当前的 activePlaylistId：先恢复，缓存发布出来的第一份列表
+        // 就已经是过滤好的那个歌单，不会先闪一下「全部」再跳过去。
+        restoreActivePlaylistOnce()
         // 进程刚起来时先把上次扫到的歌单摆上去，MediaStore 扫描随后在后台刷新。
         // 第一次安装（还没有缓存文件）时这里什么也不做，加载/空列表语义和以前完全一致。
         cachePublishJob = scope.launch { publishedFromCacheAtStart = publishCachedLibrary() }
@@ -450,28 +488,85 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     // ------------------------------------------------------------ 音乐库
 
-    fun loadLibrary() {
+    /**
+     * 冷启动恢复上次停留的歌单（只做一次）。
+     *
+     * 必须在发布缓存（[publishCachedLibrary]）之前调用：`recompute()` 按当前
+     * [LibraryUiState.activePlaylistId] 过滤，先恢复作用域，第一份列表才直接是那个歌单。
+     *
+     * 歌单已经被删掉时退回「全部」（null）：否则 `recompute()` 会拿一个永远匹配不到
+     * 任何歌曲的 id 去过滤，画面看起来就像空列表。
+     *
+     * 用 [activePlaylistRestored] 守住"只恢复一次"：这个函数只由 init 调用，
+     * 之后无论扫描结束、歌单增删还是用户点击，都不会再把启动时那份旧值套回来。
+     * 恢复本身**不**写偏好 —— 用户没有做任何操作，没必要每次启动都改动磁盘。
+     */
+    private fun restoreActivePlaylistOnce() {
+        if (activePlaylistRestored) return
+        activePlaylistRestored = true
+
+        val savedId = preferences.activePlaylistId
+        // 用 _library 里那份歌单：它就是构造这个 ViewModel 时刚从 preferences.playlists
+        // 读出来的，内容一致，省掉一次 JSON 解析。
+        val stillExists = preferences.hasActivePlaylist &&
+            _library.value.playlists.any { playlist -> playlist.id == savedId }
+
+        // 走和用户点歌单条完全相同的路径：更新状态 + 补齐该作用域的手动顺序 + 重算列表
+        applyActivePlaylist(if (stillExists) savedId else null)
+    }
+
+    /**
+     * 加载音乐库。
+     *
+     * [forceScan] = true 表示这次是**用户主动**要求扫盘（下拉刷新 / 空列表里的"刷新"按钮 /
+     * 删歌之后）。冷启动不再自动扫盘：缓存已经把列表画出来就直接收工，这样才没有
+     * "开始前零点几秒的卡顿"。
+     */
+    fun loadLibrary(forceScan: Boolean = false) {
         scope.launch {
             // 冷启动时 init 已经在读缓存了。先等它结束：只有确认列表已经（或马上就会）
-            // 由缓存画到屏幕上，才能判断这次扫描该不该跳过/让路。不等它的话，扫描会先于
-            // 缓存发布开始，"给滚动让路"根本不会生效。
+            // 由缓存画到屏幕上，才能判断这次该不该扫描。不等它的话，扫描会先于
+            // 缓存发布开始，判断也就失去意义。
             cachePublishJob?.join()
 
-            // 缓存优先：先把上次的结果画出来，再让扫描在后台覆盖。
+            // 缓存优先：先把上次的结果画出来，再决定要不要扫。
             // 注意顺序 —— 先发布缓存再决定 loading，否则会把已经画好的列表盖回加载页。
             val fromCache = publishedFromCacheAtStart || publishCachedLibrary()
             publishedFromCacheAtStart = false
-            val fingerprintFromCache = cachedFingerprint
-            cachedFingerprint = null
 
             // 已经有内容（缓存或上一次的扫描结果）时不再显示加载页，列表不会闪成空白。
             // 第一次安装没有缓存也没有旧结果，这里仍然是 true，语义和以前一致。
             _library.update { it.copy(loading = it.allSongs.isEmpty()) }
 
+            // ------------------------------------------------ 手动扫盘（用户要求）
+            // 用户原话："每次冷启动自动扫盘能改成用户手动扫盘吗，这样应该能解决冷启动
+            // 开始前零点几秒的卡顿。" 缓存已经把（非空的）列表画出来时，这里只把
+            // loading 收掉就返回：不读指纹、不查 MediaStore、不写缓存。
+            // 上一版只在"指纹没变"时才跳过扫描，指纹一变冷启动仍然会在后台扫一次；
+            // 现在这最后一段自动扫描也去掉了，冷启动的扫盘次数是 0。
+            //
+            // 还会往下走到扫描代码的只有两种情况：
+            //  - forceScan = true：用户下拉刷新 / 点了"刷新"按钮 / 删歌之后，必须重扫；
+            //  - 没有缓存（第一次安装、缓存损坏）：列表还是空的，必须扫一次把库填出来。
+            //    注意条件的后半段：缓存"发布成功"但里面是空的（老版本写的、被清过的），
+            //    也当作没有缓存处理，否则空列表会永远停在"没有歌曲"那一页。
+            if (!forceScan && fromCache && _library.value.allSongs.isNotEmpty()) {
+                _library.update { it.copy(loading = false) }
+                // 这里刻意**不消费** cachedFingerprint：留给用户下一次手动扫描，
+                // 那时媒体库要是没变就能直接秒回（见下面 FIX 5 的指纹判断）。
+                // 播放恢复 publishCachedLibrary() 已经试过一次；控制器当时若还没连上，
+                // connectPlayer() 就绪之后还会再补一次，所以这里不用重复调用。
+                return@launch
+            }
+
+            // 走到这里才需要这份指纹（用户主动扫描，或者第一次安装）。
+            val fingerprintFromCache = cachedFingerprint
+            cachedFingerprint = null
+
             // ---------------------------------------------------------------- FIX 5
             // 缓存里记着落盘那一刻的媒体库指纹。指纹一致（且缓存确实有歌）时，
-            // 我们的列表就是权威数据，整段扫描可以直接不做 —— 这正是"刚进 App
-            // 立刻拖列表卡"的根因：扫描不再发生，也就没有资源去和滚动抢。
+            // 我们的列表就是权威数据，这次扫描可以直接不做 —— 于是"下拉刷新一个没有
+            // 变化的媒体库"是秒回的：只多一次 generation 查询，不碰 MediaStore 的歌曲表。
             //
             // 只在指纹"已知"时才敢跳过：API < 30 没有 generation，readFingerprint()
             // 返回 UNKNOWN（isKnown = false），老设备的行为和以前完全一样（每次都扫）。
@@ -488,15 +583,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
-            // 缓存已经把列表画出来了，刷新不急；等一小会儿再扫，
-            // 免得用户刚进来第一次滚动正好和扫描抢资源（用户反馈就是这个时机最卡）。
-            // 第一次安装没有缓存时必须立刻扫，否则用户什么都看不到。
-            if (fromCache) delay(FIRST_SCAN_DELAY_MS)
-
             // 扫描前先记一份指纹：媒体库如果在这中间被改动，"之前"和"之后"就对不上，
             // 我们宁可不写缓存（见下面），也好过把"新的指纹 + 旧的歌单"存下去。
+            //
+            // scanning 只包住真正耗时的查询：下拉刷新的指示器认这个字段
+            // （见 [LibraryUiState.scanning]），而 loadSongs() 内部虽然吞掉了
+            // SecurityException / IllegalArgumentException，别的地方仍可能抛异常，
+            // 用 try/finally 保证扫描失败时指示器也不会一直转个不停。
+            _library.update { it.copy(scanning = true) }
             val fingerprintBeforeScan = repository.readFingerprint()
-            val songs = repository.loadSongs()
+            val songs = try {
+                repository.loadSongs()
+            } finally {
+                _library.update { it.copy(scanning = false) }
+            }
             syncManualOrder(songs)
             dropMissingSongsFromPlaylists(songs)
 
@@ -753,11 +853,56 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     /** 只看某个歌单；传 null 表示看全部 */
     fun setActivePlaylist(playlistId: Long?) {
+        // 用户点了哪个歌单，就是"现在停留在这里"：立刻落盘，冷启动才知道该回哪。
+        // 传 null（「全部」）时写哨兵 -1，读出来就是"没有歌单"。
+        preferences.activePlaylistId = playlistId ?: NO_ACTIVE_PLAYLIST_ID
+        applyActivePlaylist(playlistId)
+    }
+
+    /**
+     * 切换当前歌单的公共部分：更新状态 + 补齐当前作用域的手动顺序 + 重算列表。
+     *
+     * 用户点歌单（[setActivePlaylist]）和冷启动恢复（[restoreActivePlaylistOnce]）都走这里，
+     * 保证两条路的副作用完全一致 —— 尤其是 per-scope 手动顺序的同步不能漏。
+     */
+    private fun applyActivePlaylist(playlistId: Long?) {
         _library.update { it.copy(activePlaylistId = playlistId) }
         // 切到另一个作用域：它的顺序可能从来没排过（新歌单 / 第一次进），
         // 这里先补齐并落盘，手动模式下才有可用的顺序；已经排过的歌单顺序原样保留。
         syncManualOrder(_library.value.allSongs)
         recompute()
+    }
+
+    // --------------------------------------------------------- 列表落点
+
+    /**
+     * 上次离开时列表停在的位置（首项下标, 首项已滚出的像素），给界面做首次组合的初始值。
+     *
+     * 界面只在启动后的**第一次组合**里读它一次；之后的落盘由 [rememberListPosition] 负责，
+     * 不会反过来再喂回 `rememberLazyListState`（那会让每次保存都把列表弹回去）。
+     */
+    fun savedListPosition(): Pair<Int, Int> =
+        preferences.listFirstVisibleIndex to preferences.listFirstVisibleScrollOffset
+
+    /**
+     * 列表滚到新位置时调用（界面用 `snapshotFlow` 上报每次变化）。
+     *
+     * 滚动时这个回调每帧都可能被调，直接写 SharedPreferences 太浪费，所以做 [LIST_POSITION_DEBOUNCE_MS]
+     * 防抖：每次取消上一个任务，停下来之后才真正落盘。用户切歌、切歌单都不需要特殊处理 ——
+     * 列表本身的位置变了，这里自然会把"新的停留点"记下来。
+     *
+     * 进程被系统直接杀掉时这里当然来不及跑，但 400ms 的窗口足够小，正常退出还会由
+     * [onCleared] 立刻补写一次。
+     */
+    fun rememberListPosition(index: Int, offset: Int) {
+        pendingListFirstVisibleIndex = index
+        pendingListFirstVisibleOffset = offset
+        listPositionPersistJob?.cancel()
+        listPositionPersistJob = scope.launch {
+            delay(LIST_POSITION_DEBOUNCE_MS)
+            preferences.listFirstVisibleIndex = index
+            preferences.listFirstVisibleScrollOffset = offset
+        }
     }
 
     /**
@@ -815,6 +960,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         // 正在看这个歌单时，删掉后自动退回"全部"
         if (_library.value.activePlaylistId == playlistId) {
             _library.update { it.copy(activePlaylistId = null) }
+            // 磁盘上也不能再留着"停留在已删除的歌单"：否则每次冷启动都要靠
+            // "这个 id 不存在"的兜底判断才退回「全部」。
+            preferences.activePlaylistId = NO_ACTIVE_PLAYLIST_ID
         }
         // 统一走 applyPlaylists：落盘 + 更新状态 + 按新作用域补齐顺序 + 重算列表
         applyPlaylists(playlists)
@@ -973,17 +1121,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         clearSelection()
         // 删除改变了媒体库。先把缓存里的指纹抹掉（用 UNKNOWN 覆盖写一次），再去重新扫描。
         // 顺序不能反，而且必须等写盘完成：
-        //  - 若这次扫描失败（没权限 / MediaStore 异常），或者期间进程被杀，
-        //    磁盘上留下的是"旧歌单 + 未知指纹"，下次启动照样会重新扫描；
+        //  - 若这次扫描失败（没权限 / MediaStore 异常），或者期间进程被杀，磁盘上留下的是
+        //    "旧歌单 + 未知指纹"：UNKNOWN 永远不会通过下面的指纹判断，所以用户下一次
+        //    手动扫盘（下拉刷新）一定会真的去扫，被删掉的歌也就一定能清掉。
+        //    （冷启动已经不自动扫盘了，所以这种情况下要等用户下拉一次，而不是下次启动就好。）
         //  - 反过来先扫描再抹指纹，一旦扫描失败，磁盘上仍是"旧歌单 + 能对上的旧指纹"，
-        //    下次启动就会跳过扫描，被删掉的歌又出现在列表里（点了也没反应）。
+        //    之后连手动扫盘都会被指纹判断挡住，被删掉的歌就再也删不掉了。
         scope.launch {
             LibraryCache.save(
                 getApplication<Application>(),
                 _library.value.allSongs,
                 MediaStoreFingerprint.UNKNOWN,
             )
-            loadLibrary()
+            // 内存里那份（为了"手动扫描秒回"而留着的）指纹也要一起作废：
+            // 否则媒体库刚被删过、而 fingerprint 碰巧还是旧值时，扫描会被跳过，
+            // 已经删掉的歌又回到列表里。删歌必须真扫，所以这里走 forceScan。
+            cachedFingerprint = null
+            loadLibrary(forceScan = true)
         }
     }
 
@@ -1027,6 +1181,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        // 防抖任务很可能还没等到 400ms 就被取消；退出前把最后看到的位置立刻补写一次。
+        // best-effort：进程被系统直接杀掉时 onCleared 根本不会跑，那种情况只能靠 400ms 的防抖。
+        listPositionPersistJob?.cancel()
+        preferences.listFirstVisibleIndex = pendingListFirstVisibleIndex
+        preferences.listFirstVisibleScrollOffset = pendingListFirstVisibleOffset
+
         connection.controller?.removeListener(playerListener)
         scope.cancel()
         connection.release()
@@ -1045,13 +1205,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
          */
         const val POSITION_PERSIST_INTERVAL_MS = 5_000L
 
-        /**
-         * 缓存已经把列表画出来时，首次扫描推迟这么久才开始。
-         *
-         * 1.5s 是"够用户把第一次滚动做完、又不至于让新歌迟到太久"的折中：
-         * 冷启动后用户第一波拖动通常就在这半秒到一秒多之间，把扫描错开这一段，
-         * 滚动就不会和 MediaStore 抢 CPU/IO。第一次安装（没有缓存）时不延迟。
-         */
-        const val FIRST_SCAN_DELAY_MS = 1500L
+        /** 列表落点的落盘防抖：滚动停下来这么久才写一次 */
+        const val LIST_POSITION_DEBOUNCE_MS = 400L
+
+        /** 必须和 [LibraryPreferences] 里 `activePlaylistId` 的「全部」哨兵一致 */
+        const val NO_ACTIVE_PLAYLIST_ID = -1L
     }
 }

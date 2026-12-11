@@ -169,6 +169,12 @@ private fun YinxiaAppContent(
     // 只有"进入拖动状态"时列表才是可排序的；平时即便排序方式是手动，也不显示任何多余控件
     val manualSorting = library.manualEditing
 
+    // 冷启动的列表落点只在进入组合时读一次。之后滚动会持续落盘（ViewModel 里防抖），
+    // 但**不能**再回过头改变这两个初始值：rememberLazyListState 只在首次创建时用它们，
+    // 把保存值当普通实参反复传虽然不会重建 state，却会让人误以为它能实时跟随；
+    // 用 remember 把"启动时的那份快照"固定下来，意图最明确。
+    val initialListPosition = remember { viewModel.savedListPosition() }
+
     Scaffold(
         topBar = {
             Column {
@@ -386,7 +392,9 @@ private fun YinxiaAppContent(
 
                 library.loading -> LoadingPage()
 
-                library.allSongs.isEmpty() -> EmptyPage(onRefresh = viewModel::loadLibrary)
+                library.allSongs.isEmpty() -> EmptyPage(
+                    onRefresh = { viewModel.loadLibrary(forceScan = true) },
+                )
 
                 library.activePlaylistId != null && library.songs.isEmpty() -> Column(
                     modifier = Modifier.fillMaxSize(),
@@ -401,20 +409,20 @@ private fun YinxiaAppContent(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     EmptyPage(
-                        onRefresh = viewModel::loadLibrary,
+                        onRefresh = { viewModel.loadLibrary(forceScan = true) },
                         title = stringResource(R.string.playlist_empty),
                         hint = stringResource(R.string.playlist_empty_hint),
                     )
                 }
 
                 library.songs.isEmpty() && library.folderFilterEnabled -> EmptyPage(
-                    onRefresh = viewModel::loadLibrary,
+                    onRefresh = { viewModel.loadLibrary(forceScan = true) },
                     title = stringResource(R.string.state_no_folder),
                     hint = stringResource(R.string.state_no_folder_hint),
                 )
 
                 library.songs.isEmpty() -> EmptyPage(
-                    onRefresh = viewModel::loadLibrary,
+                    onRefresh = { viewModel.loadLibrary(forceScan = true) },
                     title = stringResource(R.string.state_no_result),
                     hint = null,
                 )
@@ -448,6 +456,17 @@ private fun YinxiaAppContent(
                         onMoveSong = viewModel::moveSongTo,
                         onDragFinished = viewModel::commitManualOrder,
                         contentPadding = PaddingValues(bottom = 8.dp),
+                        // 下拉刷新 = 用户手动扫盘：冷启动不再自动扫盘，扫盘只由这里触发。
+                        // 走 forceScan，所以"缓存已经画好了"的早退不会把它挡掉；
+                        // 媒体库没变时 loadLibrary 里的指纹判断仍然会让它秒回。
+                        onRescan = { viewModel.loadLibrary(forceScan = true) },
+                        // 用 scanning 而不是 loading：loading 只在列表为空时才为 true，
+                        // 而这块列表只在有歌时才会被渲染 —— 传 loading 的话指示器永远不亮。
+                        isRefreshing = library.scanning,
+                        // 冷启动回到上次停留的落点；之后每处滚动变化都交给 ViewModel 防抖落盘。
+                        initialFirstVisibleIndex = initialListPosition.first,
+                        initialFirstVisibleScrollOffset = initialListPosition.second,
+                        onScrollPositionChanged = viewModel::rememberListPosition,
                     )
                 }
             }

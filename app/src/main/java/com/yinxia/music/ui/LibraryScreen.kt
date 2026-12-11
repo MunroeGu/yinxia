@@ -26,6 +26,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -35,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
@@ -54,6 +56,7 @@ import com.yinxia.music.ui.theme.Motion
 import com.yinxia.music.util.formatDuration
 import com.yinxia.music.util.songDetailLines
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 
 /**
@@ -72,6 +75,13 @@ import kotlinx.coroutines.isActive
  *     旧实现每帧无条件 `dragOffset += 滚动量`：列表滚到头、滚不动时，这段偏移没有任何东西
  *     抵消它，每帧 10dp 一路累积，行就脱离手指飞出屏幕。改成推导后，滚不动时布局位置不变、
  *     推导结果也就不变；而且每次都夹在列表可见范围内，行不可能被画到列表外面。
+ *
+ * 冷启动不再自动扫盘，扫盘改成用户手动触发：[onRescan] 由下拉刷新调用（见下面的
+ * [PullToRefreshBox]）。它和内层 LazyColumn 不冲突 —— material3 的 pull-to-refresh 只消费
+ * `NestedScrollSource.UserInput`，并且要在列表自己滚不动（已经在顶部）之后才拿得到剩下的
+ * 那段下拉位移；长按拖动排序用的是行上的 pointerInput，指针在行内就被消费了，列表滚动和
+ * 下拉都收不到，而拖到边缘时的自动滚动走 `listState.scrollBy`（不是 UserInput），也不会
+ * 触发刷新。
  */
 @Composable
 fun LibraryScreen(
@@ -88,9 +98,39 @@ fun LibraryScreen(
     onMoveSong: (draggedId: Long, targetId: Long) -> Unit,
     onDragFinished: () -> Unit,
     contentPadding: PaddingValues,
+    // 用户下拉要求重新扫盘。给默认值，漏传时也能编译（原来只有 App 一个调用方）
+    onRescan: () -> Unit = {},
+    // 是否正在扫盘：只用来驱动下拉刷新的转圈指示器
+    isRefreshing: Boolean = false,
+    // 冷启动的落点（首项下标 / 首项已滚出的像素）。只在列表首次创建时用一次，见下面的 listState。
+    initialFirstVisibleIndex: Int = 0,
+    initialFirstVisibleScrollOffset: Int = 0,
+    // 列表落点变化时上报（落盘的 400ms 防抖在 ViewModel 里做，这里只负责报）
+    onScrollPositionChanged: (index: Int, offset: Int) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
 ) {
-    val listState = rememberLazyListState()
+    // 初始值只在**首次创建**这个 state 时生效：rememberLazyListState 内部是 rememberSaveable，
+    // 官方文档写明"改变传入的初始值不会重建或改变已经创建好的 state"。
+    // 所以千万不要把下面两个参数作为 remember 的 key —— 那样每次落盘都会造一个新 state、把列表弹回去。
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialFirstVisibleIndex,
+        initialFirstVisibleItemScrollOffset = initialFirstVisibleScrollOffset,
+    )
+
+    // 把列表落点每处变化上报给 ViewModel。snapshotFlow 本身只在值不等时才发下一个值
+    // （文档明确说行为类似 distinctUntilChanged）；这里再显式去重一次，让"每处不同位置只报一次"
+    // 不依赖实现细节。LaunchedEffect 只按 listState 重启，回调换了也要用最新的那个，
+    // 否则会一直调重组前捕获的旧引用。
+    val currentOnScrollPositionChanged = rememberUpdatedState(onScrollPositionChanged)
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        }
+            .distinctUntilChanged()
+            .collect { (index, offset) ->
+                currentOnScrollPositionChanged.value(index, offset)
+            }
+    }
 
     // 被拖动的行：key 用来在布局里定位它，index 用来判断它是不是已经排到首位/末位
     var draggingKey by remember { mutableStateOf<Long?>(null) }
@@ -248,80 +288,94 @@ fun LibraryScreen(
         }
     }
 
-    LazyColumn(
-        state = listState,
+    // 下拉刷新 = 用户手动扫盘。冷启动不再自动扫盘（用户要求：消掉开始前零点几秒的卡顿），
+    // 所以列表必须留一个手动入口。
+    //
+    // material3 1.4.0 的稳定 API：
+    //   PullToRefreshBox(isRefreshing, onRefresh, modifier, state = rememberPullToRefreshState(),
+    //                    contentAlignment = Alignment.TopStart, indicator = {...}, content)
+    // 前两个参数就是我们要的全部，默认 indicator 已经把转圈画在顶部，不必自己拼
+    // rememberPullToRefreshState + Modifier.pullToRefresh + PullToRefreshDefaults.Indicator。
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = onRescan,
         modifier = modifier.fillMaxSize(),
-        contentPadding = contentPadding,
     ) {
-        itemsIndexed(items = songs, key = { _, song -> song.id }) { _, song ->
-            val isDragging = sorting && draggingKey == song.id
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = contentPadding,
+        ) {
+            itemsIndexed(items = songs, key = { _, song -> song.id }) { _, song ->
+                val isDragging = sorting && draggingKey == song.id
 
-            SongRow(
-                // 行的出现/消失/换位交给 foundation 的 animateItem：
-                //  - fadeIn/fadeOut 用缓动（透明度套弹簧会过冲成闪烁）；
-                //  - placement 用 Motion.placement()（带 1px 可见阈值的弹簧）。
-                //    placementSpec 只对"正在被拖的那一行"关掉：它此刻的位置由手指
-                //    （dragOffsetY）决定，再叠一层换位动画就会被拉开、离开手指。
-                //    别的行照常动画，所以换位时其他行是滑过去的，不会瞬移。
-                modifier = Modifier.animateItem(
-                    fadeInSpec = Motion.fade<Float>(180),
-                    placementSpec = if (isDragging) null else Motion.placement(),
-                    fadeOutSpec = Motion.fade<Float>(140),
-                ),
-                song = song,
-                isCurrent = song.id == currentSongId,
-                isPlaying = isPlaying && song.id == currentSongId,
-                selectionMode = selectionMode,
-                selected = song.id in selectedIds,
-                sorting = sorting,
-                showDetails = showDetails,
-                isDragging = isDragging,
-                dragOffsetY = if (isDragging) dragOffset else 0f,
-                onClick = { if (selectionMode) onToggleSelection(song) else onSongClick(song) },
-                onLongClick = { onSongLongClick(song) },
-                dragModifier = if (sorting) {
-                    Modifier.pointerInput(song.id) {
-                        detectDragGesturesAfterLongPress(
-                            onDragStart = { offset ->
-                                // 起点下标和布局位置都从当前布局里取，避免用到过期下标
-                                val info = listState.layoutInfo.visibleItemsInfo
-                                    .firstOrNull { it.key == song.id }
-                                if (info != null) {
-                                    draggingKey = song.id
-                                    draggingIndex = info.index
-                                    // 手指在列表坐标系里的位置 = 这一行当前的布局位置 + 落点偏移
-                                    dragPointerY = info.offset + offset.y
-                                    dragGrabY = offset.y
-                                    dragOffset = 0f
-                                    autoScrollSpeed = 0f
-                                    pendingIndex = -1
-                                }
-                            },
-                            onDragEnd = {
-                                resetDrag()
-                                currentOnDragFinished.value()
-                            },
-                            onDragCancel = {
-                                resetDrag()
-                                currentOnDragFinished.value()
-                            },
-                            onDrag = { change, amount ->
-                                change.consume()
-                                // 只累加手指自己的位移（即手指在列表坐标系里的真实位置）；
-                                // 列表滚动带来的差值由 syncDragOffset() 通过布局位置抵消
-                                dragPointerY += amount.y
-                                val info = syncDragOffset()
-                                if (info != null) {
-                                    updateAutoScroll(info)
-                                    evaluateCrossing()
-                                }
-                            },
-                        )
-                    }
-                } else {
-                    Modifier
-                },
-            )
+                SongRow(
+                    // 行的出现/消失/换位交给 foundation 的 animateItem：
+                    //  - fadeIn/fadeOut 用缓动（透明度套弹簧会过冲成闪烁）；
+                    //  - placement 用 Motion.placement()（带 1px 可见阈值的弹簧）。
+                    //    placementSpec 只对"正在被拖的那一行"关掉：它此刻的位置由手指
+                    //    （dragOffsetY）决定，再叠一层换位动画就会被拉开、离开手指。
+                    //    别的行照常动画，所以换位时其他行是滑过去的，不会瞬移。
+                    modifier = Modifier.animateItem(
+                        fadeInSpec = Motion.fade<Float>(180),
+                        placementSpec = if (isDragging) null else Motion.placement(),
+                        fadeOutSpec = Motion.fade<Float>(140),
+                    ),
+                    song = song,
+                    isCurrent = song.id == currentSongId,
+                    isPlaying = isPlaying && song.id == currentSongId,
+                    selectionMode = selectionMode,
+                    selected = song.id in selectedIds,
+                    sorting = sorting,
+                    showDetails = showDetails,
+                    isDragging = isDragging,
+                    dragOffsetY = if (isDragging) dragOffset else 0f,
+                    onClick = { if (selectionMode) onToggleSelection(song) else onSongClick(song) },
+                    onLongClick = { onSongLongClick(song) },
+                    dragModifier = if (sorting) {
+                        Modifier.pointerInput(song.id) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { offset ->
+                                    // 起点下标和布局位置都从当前布局里取，避免用到过期下标
+                                    val info = listState.layoutInfo.visibleItemsInfo
+                                        .firstOrNull { it.key == song.id }
+                                    if (info != null) {
+                                        draggingKey = song.id
+                                        draggingIndex = info.index
+                                        // 手指在列表坐标系里的位置 = 这一行当前的布局位置 + 落点偏移
+                                        dragPointerY = info.offset + offset.y
+                                        dragGrabY = offset.y
+                                        dragOffset = 0f
+                                        autoScrollSpeed = 0f
+                                        pendingIndex = -1
+                                    }
+                                },
+                                onDragEnd = {
+                                    resetDrag()
+                                    currentOnDragFinished.value()
+                                },
+                                onDragCancel = {
+                                    resetDrag()
+                                    currentOnDragFinished.value()
+                                },
+                                onDrag = { change, amount ->
+                                    change.consume()
+                                    // 只累加手指自己的位移（即手指在列表坐标系里的真实位置）；
+                                    // 列表滚动带来的差值由 syncDragOffset() 通过布局位置抵消
+                                    dragPointerY += amount.y
+                                    val info = syncDragOffset()
+                                    if (info != null) {
+                                        updateAutoScroll(info)
+                                        evaluateCrossing()
+                                    }
+                                },
+                            )
+                        }
+                    } else {
+                        Modifier
+                    },
+                )
+            }
         }
     }
 }

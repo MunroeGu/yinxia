@@ -178,6 +178,37 @@ class LibraryPreferences(context: Context) {
             prefs.edit().putString(KEY_PLAYLISTS, array.toString()).apply()
         }
 
+    /**
+     * 冷启动要恢复的「上次停留在哪里」：当时看的歌单 + 列表滚到的位置。
+     *
+     * 只记**最后一份**位置，不是每个歌单各一张表 —— 用户离开时停在哪，下次就回到哪。
+     * 「全部」用 [NO_ACTIVE_PLAYLIST]（-1）表示，而不是可空 Long：
+     * SharedPreferences 只有 putLong/getLong，哨兵值比在读写两端反复处理 null 干净。
+     */
+    var activePlaylistId: Long
+        get() = prefs.getLong(KEY_ACTIVE_PLAYLIST, NO_ACTIVE_PLAYLIST)
+        set(value) {
+            prefs.edit().putLong(KEY_ACTIVE_PLAYLIST, value).apply()
+        }
+
+    /** 记住的是某个自建歌单（而不是「全部」）时为 true */
+    val hasActivePlaylist: Boolean
+        get() = activePlaylistId >= 0L
+
+    /** 列表首个可见项的下标（对应 LazyListState.firstVisibleItemIndex） */
+    var listFirstVisibleIndex: Int
+        get() = prefs.getInt(KEY_LIST_FIRST_VISIBLE_INDEX, 0)
+        set(value) {
+            prefs.edit().putInt(KEY_LIST_FIRST_VISIBLE_INDEX, value).apply()
+        }
+
+    /** 首个可见项已经滚出去多少像素（对应 LazyListState.firstVisibleItemScrollOffset） */
+    var listFirstVisibleScrollOffset: Int
+        get() = prefs.getInt(KEY_LIST_FIRST_VISIBLE_OFFSET, 0)
+        set(value) {
+            prefs.edit().putInt(KEY_LIST_FIRST_VISIBLE_OFFSET, value).apply()
+        }
+
     /** 上次播放的队列（歌曲 id 顺序）。进程被杀后靠它把队列恢复回来 */
     var queueSongIds: List<Long>
         get() = prefs.getString(KEY_QUEUE, null)
@@ -244,6 +275,12 @@ class LibraryPreferences(context: Context) {
         /** 歌词同步偏移（毫秒），见 [LibraryPreferences.lyricsOffsetMs] */
         const val KEY_LYRICS_OFFSET = "lyrics_offset_ms"
         const val KEY_PLAYLISTS = "playlists"
+        /** 上次停留的当前歌单；[NO_ACTIVE_PLAYLIST] 表示「全部」 */
+        const val KEY_ACTIVE_PLAYLIST = "active_playlist_id"
+        const val KEY_LIST_FIRST_VISIBLE_INDEX = "list_first_visible_index"
+        const val KEY_LIST_FIRST_VISIBLE_OFFSET = "list_first_visible_scroll_offset"
+        /** [activePlaylistId] 里表示「全部」的哨兵值（自建歌单的 id 从 1 开始） */
+        const val NO_ACTIVE_PLAYLIST = -1L
         const val KEY_QUEUE = "queue_song_ids"
         const val KEY_QUEUE_INDEX = "queue_index"
         const val KEY_QUEUE_POSITION = "queue_position_ms"
