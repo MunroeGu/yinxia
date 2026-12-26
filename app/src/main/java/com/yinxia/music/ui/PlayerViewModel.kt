@@ -8,17 +8,25 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import com.yinxia.music.R
+import com.yinxia.music.data.ArtworkLoader
 import com.yinxia.music.data.FolderEntry
 import com.yinxia.music.data.LibraryCache
 import com.yinxia.music.data.LibraryPreferences
+import com.yinxia.music.data.LyricsDoc
+import com.yinxia.music.data.MatchField
+import com.yinxia.music.data.MatchRepository
 import com.yinxia.music.data.MediaStoreFingerprint
+import com.yinxia.music.data.MetadataOverride
 import com.yinxia.music.data.MusicRepository
 import com.yinxia.music.data.Playlist
+import com.yinxia.music.data.SavedMatch
 import com.yinxia.music.data.Song
+import com.yinxia.music.data.SongMatch
 import com.yinxia.music.data.SortMode
 import com.yinxia.music.player.PlaybackConnection
 import com.yinxia.music.player.toMediaItem
 import com.yinxia.music.widget.PlayerWidget
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,6 +79,8 @@ data class LibraryUiState(
     val selectedFolders: Set<String> = emptySet(),
     val selectionMode: Boolean = false,
     val selectedSongIds: Set<Long> = emptySet(),
+    /** 当前实际生效的歌曲信息覆盖 id（给界面决定是否显示「恢复原信息」/「当前使用」） */
+    val metadataOverrideIds: Set<Long> = emptySet(),
 )
 
 data class PlaybackUiState(
@@ -98,6 +108,22 @@ data class PlaybackUiState(
             0f
         }
 }
+
+/**
+ * 当前播放歌曲的匹配状态。
+ *
+ * 歌词读取和歌曲信息覆盖现在都由 ViewModel 统一持有：两者共用同一份本地匹配文件
+ * （[MatchRepository]），存储键用原始歌曲算，所以标题被覆盖以后歌词还能找得到。
+ * [songId] 用来判断这份状态是不是当前这首歌的（换歌后、读取完成前界面按加载中处理）。
+ */
+data class MatchUiState(
+    val songId: Long = NO_SONG_ID,
+    /** 已保存歌词解析后的文档；null = 还没匹配或匹配文件损坏 */
+    val lyricsDoc: LyricsDoc? = null,
+    val lyricsLoading: Boolean = false,
+    /** 当前歌曲保存下来的完整匹配（歌词候选 + 歌曲信息覆盖 + 候选 id） */
+    val savedMatch: SavedMatch? = null,
+)
 
 /**
  * 界面状态持有者。
@@ -147,6 +173,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     /** 冷启动缓存只读一次：init 和 loadLibrary 都可能触发，避免重复解析同一份 JSON */
     private var cacheRestored = false
+
+    /**
+     * 扫描/缓存里的「原始」歌曲（不含用户匹配的歌曲信息覆盖）。
+     * LibraryCache 的写入、覆盖的重新映射都以它为准，所以清除覆盖能立刻恢复原信息，
+     * 也绝不会把覆盖写进扫描缓存。
+     */
+    private var rawSongs: List<Song> = emptyList()
+
+    /** 当前生效的歌曲信息覆盖，按歌曲 id 索引 */
+    private var metadataOverrides: Map<Long, MetadataOverride> = emptyMap()
+
+    /** 覆盖是否已经从磁盘读过（之后由 applyMatch / clearMetadataOverride 主动重读） */
+    private var metadataOverridesLoaded = false
 
     /** 冷启动那次"用缓存填列表"的任务，loadLibrary 要先等它结束才知道列表是不是已经画出来了 */
     private var cachePublishJob: Job? = null
@@ -205,6 +244,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _playback = MutableStateFlow(PlaybackUiState())
     val playback: StateFlow<PlaybackUiState> = _playback.asStateFlow()
 
+    /** 当前播放歌曲的歌词 / 已保存匹配；只在播放页读取，界面用 collectAsState 收集 */
+    private val _matchState = MutableStateFlow(MatchUiState())
+    val matchState: StateFlow<MatchUiState> = _matchState.asStateFlow()
+
+    /** 正在进行的歌词/匹配读取任务：切歌或重新匹配时取消，避免旧结果覆盖新结果 */
+    private var lyricsLoadJob: Job? = null
+
     /** 需要交给系统弹确认框的删除请求 */
     private val _pendingDelete = MutableStateFlow<List<Song>>(emptyList())
     val pendingDelete: StateFlow<List<Song>> = _pendingDelete.asStateFlow()
@@ -244,6 +290,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun connectPlayer() {
         connection.connect { controller ->
             controller.addListener(playerListener)
+            // 恢复循环模式（默认列表循环）：Player 连接后默认是 OFF，
+            // 不设的话最后一首播完会直接停下。偏好里存着用户上次的选择。
+            controller.repeatMode = preferences.repeatMode
             syncPlayback()
             if (controller.isPlaying) startProgressUpdates()
             // 恢复上次播放：控制器就绪这一刻缓存可能已经画好了，也可能还没有，
@@ -336,6 +385,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
             else -> Player.REPEAT_MODE_OFF
         }
+        // 记住用户的选择：下次冷启动连接播放器时恢复，而不是每次都重置回列表循环
+        preferences.repeatMode = controller.repeatMode
     }
 
     /**
@@ -597,6 +648,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             } finally {
                 _library.update { it.copy(scanning = false) }
             }
+            // 扫描结果是原始标签：保存下来做覆盖映射和缓存，覆盖绝不写回扫描缓存
+            rawSongs = songs
+            // 这次扫描是媒体库的权威结果：清掉已删除歌曲的匹配文件（JSON + 封面），
+            // 再重读覆盖，避免已删除歌曲的覆盖还留在内存里、撞上以后被复用的 song id。
+            // 只在扫到非空结果时清理：扫描失败也会返回空表，不能拿空集去删所有人的匹配。
+            if (songs.isNotEmpty()) {
+                runMatchCall {
+                    MatchRepository.prune(
+                        getApplication<Application>(),
+                        songs.mapTo(HashSet()) { it.id },
+                    )
+                }
+            }
+            reloadMetadataOverrides()
+            val displayed = songs.map(::mapSong)
+            val overrideIds = activeMetadataOverrideIds(songs)
+            syncOverrideCovers()
+
             syncManualOrder(songs)
             dropMissingSongsFromPlaylists(songs)
 
@@ -607,24 +676,29 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             // 内容没变时只把 loading 收掉，其余一概不动（顺带也省掉了主线程上的
             // buildFolders 与 recompute 排序）。别把这层判断"简化"回无条件更新。
             //
-            // 顺带比较 title：只比 id 的话，在外面改了标签（id 不变、标题变了）就永远
-            // 不会刷新那一行。title 是 String，比较不分配内存，代价可以忽略。
-            // 其余字段（专辑、时长…）即使变了也不影响这一行是否需要重画，
-            // 而且缓存每次扫描都会重写，下次启动读到的就是新数据。
+            // 顺带比较 title/artist/album：只比 id 的话，在外面改了标签（id 不变、标题变了）
+            // 就永远不会刷新那一行；歌曲信息覆盖也只影响这三个字段。String 比较不分配内存，
+            // 代价可以忽略。其余字段（时长…）即使变了也不影响这一行是否需要重画。
             val current = _library.value.allSongs
-            val unchanged = songs.size == current.size &&
-                songs.indices.all {
-                    songs[it].id == current[it].id && songs[it].title == current[it].title
+            val unchanged = displayed.size == current.size &&
+                displayed.indices.all {
+                    displayed[it].id == current[it].id &&
+                        displayed[it].title == current[it].title &&
+                        displayed[it].artist == current[it].artist &&
+                        displayed[it].album == current[it].album
                 }
 
             if (unchanged) {
-                _library.update { it.copy(loading = false) }
+                _library.update {
+                    it.copy(loading = false, metadataOverrideIds = overrideIds)
+                }
             } else {
                 _library.update {
                     it.copy(
-                        allSongs = songs,
-                        folders = MusicRepository.buildFolders(songs),
+                        allSongs = displayed,
+                        folders = MusicRepository.buildFolders(displayed),
                         loading = false,
+                        metadataOverrideIds = overrideIds,
                     )
                 }
                 recompute()
@@ -671,15 +745,22 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         // 解析是挂起的，期间可能已经有扫描结果回来了，发布前再确认一次
         if (_library.value.allSongs.isNotEmpty()) return false
 
+        rawSongs = cached
+        ensureMetadataOverridesLoaded()
+        val displayed = cached.map(::mapSong)
+        val overrideIds = activeMetadataOverrideIds(cached)
+        syncOverrideCovers()
+
         syncManualOrder(cached)
         // 刻意不在这里 dropMissingSongsFromPlaylists：缓存可能比真实库旧，
         // 拿旧数据去删歌单条目是会落盘的破坏性操作，等下面真正扫完再清理。
         _library.update {
             it.copy(
-                allSongs = cached,
+                allSongs = displayed,
                 // 文件夹列表本来也只是从歌曲汇总出来的，不需要重新扫描
-                folders = MusicRepository.buildFolders(cached),
+                folders = MusicRepository.buildFolders(displayed),
                 loading = false,
+                metadataOverrideIds = overrideIds,
             )
         }
         recompute()
@@ -689,6 +770,231 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         // 控制器还没连上时它会不置位地返回，connectPlayer 就绪后再补一次。
         restorePlaybackIfIdle()
         return true
+    }
+
+    // ------------------------------------------- 歌曲匹配（歌词 + 歌曲信息统一管理）
+
+    /**
+     * 把磁盘上的歌曲信息覆盖读进内存。冷启动只在第一次用到时读一次；
+     * [applyMatch] / [clearMetadataOverride] 会显式重读。
+     */
+    private suspend fun ensureMetadataOverridesLoaded() {
+        if (metadataOverridesLoaded) return
+        reloadMetadataOverrides()
+    }
+
+    private suspend fun reloadMetadataOverrides() {
+        val loaded = runMatchCall {
+            MatchRepository.loadOverrides(getApplication<Application>())
+        }
+        // 读盘失败时保留上一次的有效映射，不要因为一次瞬时 IO 错误把界面上的覆盖全丢掉
+        if (loaded != null) metadataOverrides = loaded
+        metadataOverridesLoaded = true
+    }
+
+    /**
+     * 跑一次可能失败的挂起调用，失败返回 null。
+     *
+     * 不能直接用 `runCatching { ... }.getOrNull()`：它会把 CancellationException 也吞掉，
+     * 被取消的旧读取任务就会在取消后继续写 [_matchState]、旧歌词盖掉新歌。
+     * 这里取消异常原样抛出，让协程立刻停下。
+     */
+    private suspend fun <T> runMatchCall(block: suspend () -> T): T? =
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+
+    /**
+     * 把原始扫描结果按当前覆盖映射成界面显示的 Song。
+     * 只动 title/artist/album；id、uri、时长、文件夹等保持原样。
+     *
+     * 覆盖里记录着保存那一刻的原始标题/歌手：重扫后 id 被别的文件复用时，
+     * 只要对不上就不套用（宁可显示原始标签，也不要拿另一首歌的封面/信息顶着）。
+     */
+    private fun mapSong(song: Song): Song {
+        val metaOverride = metadataOverrides[song.id] ?: return song
+        if (metaOverride.originalTitle != song.title) return song
+        if (metaOverride.originalArtist != song.artist) return song
+        return song.copy(
+            title = metaOverride.title ?: song.title,
+            artist = metaOverride.artist ?: song.artist,
+            album = metaOverride.album ?: song.album,
+        )
+    }
+
+    /** 当前真正能套用的覆盖 id（给界面判断「恢复原信息」该不该出现） */
+    private fun activeMetadataOverrideIds(songs: List<Song>): Set<Long> {
+        if (metadataOverrides.isEmpty()) return emptySet()
+        return songs.asSequence()
+            .filter { song ->
+                val metaOverride = metadataOverrides[song.id] ?: return@filter false
+                metaOverride.originalTitle == song.title && metaOverride.originalArtist == song.artist
+            }
+            .map { it.id }
+            .toSet()
+    }
+
+    /** 把当前生效的覆盖封面文件名交给 ArtworkLoader；清空时也会传空表，退回系统封面 */
+    private fun syncOverrideCovers() {
+        val covers = HashMap<Long, String>()
+        if (metadataOverrides.isNotEmpty()) {
+            for (raw in rawSongs) {
+                val metaOverride = metadataOverrides[raw.id] ?: continue
+                if (metaOverride.originalTitle != raw.title || metaOverride.originalArtist != raw.artist) continue
+                val coverFile = metaOverride.coverFile ?: continue
+                covers[raw.id] = coverFile
+            }
+        }
+        // 扫描后原始标签变了、旧覆盖不再适用时，映射也会变化：内存里的旧封面必须作废
+        if (ArtworkLoader.setOverrideCovers(covers)) ArtworkLoader.clear()
+    }
+
+    /** 覆盖变了之后：重新映射整个库并重算列表（排序/搜索/歌单都会跟着新标题走） */
+    private fun applyMappedMetadata() {
+        val mapped = rawSongs.map(::mapSong)
+        val overrideIds = activeMetadataOverrideIds(rawSongs)
+        _library.update {
+            it.copy(allSongs = mapped, metadataOverrideIds = overrideIds)
+        }
+        recompute()
+    }
+
+    /**
+     * 界面上的 Song 可能已经套过歌曲信息覆盖；歌词/信息的存储键都必须用原始歌曲算，
+     * 所以这里先从 [rawSongs] 取回原始那一首。找不到时退回传进来的
+     * （原始库还没加载好的极端情况，此时界面上的标签也还没有被覆盖过）。
+     */
+    fun rawSongOf(song: Song): Song = rawSongs.firstOrNull { it.id == song.id } ?: song
+
+    /**
+     * 读取当前播放歌曲已保存的匹配（歌词 + 歌曲信息覆盖）。
+     *
+     * 以前歌词由 NowPlaying 直接拿界面上的 Song 去读，而那条 Song 的歌名可能已经被
+     * 歌曲信息覆盖改过 —— 存储键跟着变，歌词就找不到了。现在统一走这里：先拿原始歌曲，
+     * 再读同一份匹配文件。切歌 / 重新读取时取消上一次任务，旧结果不会覆盖新歌。
+     */
+    fun loadMatch(song: Song) {
+        val raw = rawSongOf(song)
+        val songId = raw.id
+        lyricsLoadJob?.cancel()
+        _matchState.update { state ->
+            if (state.songId == songId) {
+                state.copy(lyricsLoading = true)
+            } else {
+                MatchUiState(songId = songId, lyricsLoading = true)
+            }
+        }
+        lyricsLoadJob = scope.launch {
+            val saved = runMatchCall {
+                MatchRepository.load(getApplication<Application>(), raw)
+            }
+            if (!isActive) return@launch
+            _matchState.update { state ->
+                if (state.songId != songId) {
+                    state
+                } else {
+                    state.copy(
+                        lyricsDoc = saved?.lyricsDoc,
+                        lyricsLoading = false,
+                        savedMatch = saved,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 应用一次匹配里用户勾选的部分。
+     *
+     * [fields] 决定落盘和显示各改哪些：只勾歌词时完全不碰歌曲信息（也不刷新封面缓存）；
+     * 只勾封面时只换封面，歌名/歌手/专辑和歌词保持原样。调用方传来的是界面显示用的
+     * Song，保存时先从 [rawSongs] 取回原始那首做存储键。
+     */
+    fun applyMatch(song: Song, match: SongMatch, fields: Set<MatchField>) {
+        if (fields.isEmpty()) return
+        val raw = rawSongOf(song)
+
+        // 歌词先在内存里解析出来立刻显示（和以前一样），落盘异步做：
+        // 存盘即使失败（磁盘满 / IO 异常）也不该把已经能看的东西吞掉，只提示一句。
+        if (MatchField.LYRICS in fields) {
+            lyricsLoadJob?.cancel()
+            val doc = runCatching { MatchRepository.parse(match) }.getOrNull()
+            _matchState.update { state ->
+                val base = if (state.songId == raw.id) state else MatchUiState(songId = raw.id)
+                base.copy(
+                    lyricsDoc = doc,
+                    lyricsLoading = false,
+                    savedMatch = (base.savedMatch ?: SavedMatch()).copy(
+                        lyrics = match,
+                        lyricsDoc = doc,
+                    ),
+                )
+            }
+        }
+
+        scope.launch {
+            val applied = runMatchCall {
+                MatchRepository.apply(getApplication<Application>(), raw, match, fields)
+            }
+            if (applied == null) {
+                Toast.makeText(
+                    getApplication<Application>(),
+                    R.string.match_save_failed,
+                    Toast.LENGTH_SHORT,
+                ).show()
+            } else {
+                // 成功后再从磁盘读一次，把真正保存下来的候选 id / 歌词同步回来
+                reloadMatchState(raw)
+            }
+
+            // 只有勾了歌曲信息字段才需要重映射显示和刷新封面缓存；只配歌词不碰这些
+            if (applied != null && fields.any { it != MatchField.LYRICS }) {
+                reloadMetadataOverrides()
+                syncOverrideCovers()
+                ArtworkLoader.clear()
+                applyMappedMetadata()
+            }
+        }
+    }
+
+    /** 恢复原信息：只清歌曲信息覆盖和它引用的封面，已保存歌词不动 */
+    fun clearMetadataOverride(song: Song) {
+        val raw = rawSongOf(song)
+        scope.launch {
+            // clearMetadata 只删信息段及其封面，不碰歌词；失败也继续，保证界面侧能走到重新映射
+            runMatchCall {
+                MatchRepository.clearMetadata(getApplication<Application>(), raw)
+            }
+
+            reloadMetadataOverrides()
+            syncOverrideCovers()
+            ArtworkLoader.clear()
+            applyMappedMetadata()
+            reloadMatchState(raw)
+        }
+    }
+
+    /** 从磁盘重读当前歌曲的匹配状态（用于匹配写入成功 / 恢复原信息之后） */
+    private suspend fun reloadMatchState(raw: Song) {
+        if (_matchState.value.songId == raw.id) lyricsLoadJob?.cancel()
+        val saved = runMatchCall {
+            MatchRepository.load(getApplication<Application>(), raw)
+        }
+        _matchState.update { state ->
+            if (state.songId != raw.id) {
+                state
+            } else {
+                state.copy(
+                    lyricsDoc = saved?.lyricsDoc,
+                    lyricsLoading = false,
+                    savedMatch = saved,
+                )
+            }
+        }
     }
 
     /** 取某个作用域的手动顺序（第一次用到才从偏好里读），返回常驻内存的可变表 */
@@ -1128,9 +1434,21 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         //  - 反过来先扫描再抹指纹，一旦扫描失败，磁盘上仍是"旧歌单 + 能对上的旧指纹"，
         //    之后连手动扫盘都会被指纹判断挡住，被删掉的歌就再也删不掉了。
         scope.launch {
+            // 删掉的歌曲：立刻 best-effort 清掉它们的匹配文件（歌词 + 信息覆盖 + 封面）。
+            // 后面的强制扫描还会按扫描结果再 prune 一次；这里先清是为了「媒体库里已经没有歌了」
+            // 这种扫到空表、prune 又不敢删的边界情况，文件也不会留下来。
+            deleted.forEach { song ->
+                val raw = rawSongs.firstOrNull { it.id == song.id } ?: song
+                runMatchCall {
+                    MatchRepository.clear(getApplication<Application>(), raw)
+                }
+            }
+
+            // 缓存只存原始扫描结果：allSongs 可能是套了歌曲信息覆盖的显示用列表
+            val rawForCache = rawSongs.ifEmpty { _library.value.allSongs }
             LibraryCache.save(
                 getApplication<Application>(),
-                _library.value.allSongs,
+                rawForCache,
                 MediaStoreFingerprint.UNKNOWN,
             )
             // 内存里那份（为了"手动扫描秒回"而留着的）指纹也要一起作废：

@@ -136,6 +136,16 @@ class LibraryPreferences(context: Context) {
         set(value) { prefs.edit().putBoolean(KEY_LYRICS_TRANSLATION, value).apply() }
 
     /**
+     * 播放器循环模式（对应 Media3 的 Player.REPEAT_MODE_*：0=关 1=单曲 2=列表）。
+     *
+     * 默认列表循环（2）：用户希望"最后一首播完回到第一首继续"。
+     * 存到偏好里，用户在播放页手动切过（单曲/关）之后也会记住，不会每次连接都重置。
+     */
+    var repeatMode: Int
+        get() = prefs.getInt(KEY_REPEAT_MODE, 2)
+        set(value) { prefs.edit().putInt(KEY_REPEAT_MODE, value).apply() }
+
+    /**
      * 歌词同步偏移（毫秒）：正数=歌词提前，负数=歌词延后。不同来源的 LRC 常有几百毫秒偏差。
      *
      * 上下限 ±3000ms 在写入处夹一次：这是个"微调"旋钮，不是音轨对齐工具；
@@ -272,6 +282,8 @@ class LibraryPreferences(context: Context) {
         const val KEY_DEFAULT_ACCENT = "default_accent_argb"
         const val KEY_SHOW_DETAILS = "show_song_details"
         const val KEY_LYRICS_TRANSLATION = "lyrics_translation"
+        /** 循环模式（0=关 1=单曲 2=列表），默认列表循环 */
+        const val KEY_REPEAT_MODE = "repeat_mode"
         /** 歌词同步偏移（毫秒），见 [LibraryPreferences.lyricsOffsetMs] */
         const val KEY_LYRICS_OFFSET = "lyrics_offset_ms"
         const val KEY_PLAYLISTS = "playlists"

@@ -14,9 +14,13 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.io.File
 
 /**
  * 封面加载与配色提取：不引第三方图片库，也不引 Palette。
@@ -66,6 +70,32 @@ object ArtworkLoader {
     private val seedCache = LruCache<String, Color>(SEED_CACHE_SIZE)
 
     /**
+     * 当前生效的歌曲信息覆盖封面：songId -> filesDir/match_covers 下的文件名。
+     * 由 PlayerViewModel 根据已校验的覆盖设置，[load] 在 IO 线程读取。
+     */
+    @Volatile
+    private var overrideCovers: Map<Long, String> = emptyMap()
+
+    /**
+     * 封面缓存版本。每次 [clear] 自增：Compose 的 Artwork 用它重新加载封面，
+     * 桌面插件用 [cacheRevision] 判断自己的圆角封面缓存是否过期。
+     */
+    private val _revision = MutableStateFlow(0L)
+    val revision: StateFlow<Long> = _revision.asStateFlow()
+    val cacheRevision: Long get() = _revision.value
+
+    /**
+     * 设置当前生效的覆盖封面文件名；传空表即全部退回系统内嵌封面。
+     * @return 映射是否真的发生了变化（调用方据此决定要不要清掉旧的解码缓存）
+     */
+    fun setOverrideCovers(covers: Map<Long, String>): Boolean {
+        val next = HashMap(covers)
+        val changed = next != overrideCovers
+        overrideCovers = next
+        return changed
+    }
+
+    /**
      * 同时最多允许 [MAX_CONCURRENT_DECODES] 个封面解码。
      *
      * 这是一道"防止病态突发"的护栏，不是给常见路径调的性能参数：
@@ -97,7 +127,11 @@ object ArtworkLoader {
         }
 
     suspend fun load(context: Context, song: Song, targetPx: Int = LARGE_PX): ImageBitmap? {
-        if (song.albumId <= 0L && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        // 有信息覆盖时封面和 MediaStore 的专辑 id 无关（albumId 可能无效）
+        val hasOverrideCover = overrideCovers[song.id] != null
+        if (!hasOverrideCover && song.albumId <= 0L && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return null
+        }
         val key = cacheKey(song.id, targetPx)
         memoryCache.get(key)?.let { return it }
         val bitmap = decodeLimited(context, song, targetPx) ?: return null
@@ -155,6 +189,7 @@ object ArtworkLoader {
     fun clear() {
         memoryCache.evictAll()
         seedCache.evictAll()
+        _revision.value = _revision.value + 1L
     }
 
     /**
@@ -165,16 +200,47 @@ object ArtworkLoader {
      * Android 10+ 直接把这个尺寸交给系统，让系统缩好再跨进程传回来
      * （小图不只是省我们这边的内存，也省了 IPC 的数据量）。
      */
-    private fun decode(context: Context, song: Song, targetPx: Int): Bitmap? = try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // 系统这条路径本身就会按请求的尺寸缩放
-            context.contentResolver.loadThumbnail(song.uri, thumbnailSizeFor(targetPx), null)
-        } else {
-            decodeLegacyAlbumArt(context, song.albumId, targetPx)
+    private fun decode(context: Context, song: Song, targetPx: Int): Bitmap? {
+        return try {
+            // 用户匹配/保存过的封面优先于系统内嵌封面；文件坏了再退回原来的路径
+            val overrideCover = overrideCovers[song.id]
+            if (overrideCover != null) {
+                decodeLocalCover(context, overrideCover, targetPx)?.let { return it }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // 系统这条路径本身就会按请求的尺寸缩放
+                context.contentResolver.loadThumbnail(song.uri, thumbnailSizeFor(targetPx), null)
+            } else {
+                decodeLegacyAlbumArt(context, song.albumId, targetPx)
+            }
+        } catch (_: Throwable) {
+            // 封面缺失、解码失败、权限边缘情况都当没有封面
+            null
         }
-    } catch (_: Throwable) {
-        // 封面缺失、解码失败、权限边缘情况都当没有封面
-        null
+    }
+
+    /**
+     * 解码 match_covers 下的覆盖封面。和老的 albumart 路径一样：
+     * 先只读图片头拿尺寸，再按 inSampleSize 缩到接近 [targetPx]。
+     *
+     * [coverFile] 来自自家 JSON 且已校验；仍然只取文件名，防止任何路径穿越。
+     */
+    private fun decodeLocalCover(context: Context, coverFile: String, targetPx: Int): Bitmap? {
+        val dir = File(context.filesDir, MatchRepository.COVER_DIR_NAME)
+        val file = File(dir, File(coverFile).name)
+        if (!file.isFile) return null
+
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            file.inputStream().use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = sampleSizeFor(bounds.outWidth, bounds.outHeight, targetPx)
+            }
+            file.inputStream().use { BitmapFactory.decodeStream(it, null, options) }
+        }.getOrNull()
     }
 
     /** 统一走信号量 + IO 线程，避免列表首帧把设备一次性打满。 */
@@ -322,5 +388,6 @@ object ArtworkLoader {
      * 缓存键：同一首歌的小图和大图必须能共存，所以尺寸要进 key。
      * 两套内存缓存（位图、种子色）用同一套 key。
      */
-    private fun cacheKey(songId: Long, targetPx: Int): String = "$songId@$targetPx"
+    private fun cacheKey(songId: Long, targetPx: Int): String =
+        "$songId@$targetPx@${_revision.value}"
 }

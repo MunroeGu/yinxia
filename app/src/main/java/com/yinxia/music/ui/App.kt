@@ -83,10 +83,12 @@ fun YinxiaApp(
     // 变了"时才通知读取者，于是进度 tick 被挡在门外，切歌时照常生效。
     val currentSongId by remember { derivedStateOf { playback.currentSongId } }
     val playingSong = library.allSongs.firstOrNull { it.id == currentSongId }
+    // 用户匹配/恢复歌曲封面会让 ArtworkLoader 的版本号变化；同一首歌也要重新取一次主色
+    val coverRevision by ArtworkLoader.revision.collectAsState()
 
     // 主题色优先跟随当前播放歌曲的封面；没有封面就退回用户自选的默认色
     var coverSeed by remember { mutableStateOf<Color?>(null) }
-    LaunchedEffect(playingSong?.id) {
+    LaunchedEffect(playingSong?.id, coverRevision) {
         coverSeed = playingSong?.let { ArtworkLoader.coverColor(context, it) }
     }
     val seed = coverSeed ?: library.defaultAccentArgb?.let { Color(it) }
@@ -640,6 +642,14 @@ private fun YinxiaAppContent(
                 onSeek = viewModel::seekTo,
                 onToggleShuffle = viewModel::toggleShuffle,
                 onCycleRepeat = viewModel::cycleRepeat,
+                // 歌词和歌曲信息共用一套匹配状态 + 一个面板
+                matchState = viewModel.matchState,
+                onLoadMatch = viewModel::loadMatch,
+                onApplyMatch = viewModel::applyMatch,
+                onClearMetadata = viewModel::clearMetadataOverride,
+                hasMetadataOverride = currentSong.id in library.metadataOverrideIds,
+                // 搜索/存储键用原始歌曲：标题被覆盖后，重新匹配仍按原始标签搜和存
+                searchSong = viewModel.rawSongOf(currentSong),
             )
         }
     }

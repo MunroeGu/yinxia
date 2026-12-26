@@ -64,6 +64,13 @@ object PlayerWidget {
     private var coverSongId = -1L
     private var coverImage: Bitmap? = null
 
+    /**
+     * 上次构建 [coverImage] 时的 ArtworkLoader 版本。
+     * 用户匹配/恢复歌曲信息会清空封面缓存并让版本号自增，这里必须跟着失效，
+     * 否则同一首歌的桌面插件封面会一直停在旧图上。
+     */
+    private var coverRevision = -1L
+
     /** 占位封面（带圆角）只生成一次，不随歌曲变 */
     private var placeholderImage: Bitmap? = null
 
@@ -405,11 +412,13 @@ object PlayerWidget {
     /** 只按歌曲 id 取封面（receiver 里只有 mediaId，没有 Song 对象） */
     fun coverFor(songId: Long?): Bitmap? {
         if (songId == null) return null
-        if (songId == coverSongId) return coverImage
+        val revision = ArtworkLoader.cacheRevision
+        if (songId == coverSongId && revision == coverRevision) return coverImage
 
         val source = ArtworkLoader.cached(songId)?.asAndroidBitmap() ?: return null
-        val rounded = roundedSquare(source, COVER_RADIUS)
+        val rounded = roundedSquare(source, COVER_RADIUS) ?: return null
         coverSongId = songId
+        coverRevision = revision
         coverImage = rounded
         return rounded
     }

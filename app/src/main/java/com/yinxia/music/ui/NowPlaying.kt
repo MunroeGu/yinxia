@@ -1,6 +1,5 @@
 package com.yinxia.music.ui
 
-import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
@@ -38,11 +37,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -65,14 +63,14 @@ import androidx.media3.common.Player
 import com.yinxia.music.R
 import com.yinxia.music.data.ArtworkLoader
 import com.yinxia.music.data.LibraryPreferences
-import com.yinxia.music.data.LyricsCandidate
 import com.yinxia.music.data.LyricsDoc
-import com.yinxia.music.data.LyricsRepository
+import com.yinxia.music.data.MatchField
 import com.yinxia.music.data.Song
+import com.yinxia.music.data.SongMatch
 import com.yinxia.music.util.formatDuration
 import kotlin.math.abs
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 
 /**
  * 全屏播放页（由 ModalBottomSheet 承载）。
@@ -83,8 +81,10 @@ import kotlinx.coroutines.launch
  * 进度条拖动期间用本地 dragPosition 显示，松手才 seek：
  * 否则每帧都把拖动位置写回播放器，会和播放进度互相打架，出现"拖不动"的抖动。
  *
- * 歌词数据刻意不经 App / PlayerViewModel：搜索、保存、读取都在这里直接调 [LyricsRepository]。
- * 播放页自带一份歌词状态，[NowPlayingContent] 的调用签名因此一个字都不用改，App.kt 无需配合。
+ * 歌词和歌曲信息匹配现在都由 ViewModel 统一管理：两边共用同一份本地匹配文件
+ * （[com.yinxia.music.data.MatchRepository]），存储键用原始歌曲算，所以标题被覆盖后
+ * 歌词仍能找到。这里只读 [MatchUiState]，并回调 ViewModel 的加载 / 应用 / 恢复入口。
+ * 「匹配」是一个统一入口，打开后面板里再勾选要应用哪些字段。
  */
 @Composable
 fun NowPlayingContent(
@@ -110,20 +110,40 @@ fun NowPlayingContent(
     onSeek: (Long) -> Unit,
     onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
+    /** 当前播放歌曲的歌词 / 已保存匹配（ViewModel 持有） */
+    matchState: StateFlow<MatchUiState>,
+    onLoadMatch: (Song) -> Unit,
+    onApplyMatch: (Song, SongMatch, Set<MatchField>) -> Unit,
+    onClearMetadata: (Song) -> Unit,
+    /** 当前歌曲是否正在套用歌曲信息覆盖：只用于面板里的「恢复原信息」入口 */
+    hasMetadataOverride: Boolean = false,
+    /**
+     * 搜索匹配用的原始歌曲（未经歌曲信息覆盖）。存储键和搜索词都用它，
+     * 标题被覆盖以后重新匹配仍然按原始歌名/歌手搜；界面显示仍用 [song]。
+     */
+    searchSong: Song = song,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+
+    // 只认属于当前这首歌的状态：换歌后的第一帧还没读完新歌，按加载中处理，
+    // 不要把上一首的歌词闪出来。
+    val matchUi by matchState.collectAsState()
+    val loadedMatch = matchUi.takeIf { it.songId == song.id }
+    val lyricsDoc = loadedMatch?.lyricsDoc
+    val lyricsLoading = loadedMatch?.lyricsLoading ?: true
+    val savedLyricsId = loadedMatch?.savedMatch?.lyrics?.id
+    val savedMetadataId = loadedMatch?.savedMatch?.metadataCandidateId
+
+    // 歌词读取和歌曲信息匹配走同一个入口；换歌时由 ViewModel 取消上一次读取。
+    LaunchedEffect(song.id) { onLoadMatch(song) }
 
     var dragPosition by remember { mutableStateOf<Float?>(null) }
 
     // 是否在歌词页。刻意不挂 song.id：正在读歌词时切歌不该被踹回封面，
-    // 新歌的歌词由下面的 LaunchedEffect(song.id) 负责换。
+    // 新歌的歌词由上面的 LaunchedEffect(song.id) 负责换。
     var showLyrics by remember { mutableStateOf(false) }
     var showPicker by remember { mutableStateOf(false) }
-    var savedCandidate by remember { mutableStateOf<LyricsCandidate?>(null) }
-    var lyricsDoc by remember { mutableStateOf<LyricsDoc?>(null) }
-    var lyricsLoading by remember { mutableStateOf(true) }
 
     // 「原文 / 原文+译文」是持久化偏好：进入页面时从 LibraryPreferences 读一次，
     // 之后用本地 State 驱动重绘、并在点击时写回偏好。
@@ -172,19 +192,6 @@ fun NowPlayingContent(
                 lastFrameNs = frameNs
             }
         }
-    }
-
-    // 换歌：先清空上一首的歌词，再读"已经给这首歌保存过的那一份"
-    LaunchedEffect(song.id) {
-        lyricsLoading = true
-        lyricsDoc = null
-        savedCandidate = null
-        val saved = runCatching { LyricsRepository.loadSaved(context, song) }.getOrNull()
-        savedCandidate = saved
-        lyricsDoc = saved?.let { candidate ->
-            runCatching { LyricsRepository.parse(candidate) }.getOrNull()
-        }
-        lyricsLoading = false
     }
 
     val total = durationMs.coerceAtLeast(1L)
@@ -253,23 +260,24 @@ fun NowPlayingContent(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.align(Alignment.Center),
             )
-            if (showLyrics && lyricsDoc != null) {
-                TextButton(
-                    onClick = { showPicker = true },
-                    modifier = Modifier.align(Alignment.CenterEnd),
-                ) {
-                    Text(
-                        text = stringResource(R.string.lyrics_rematch),
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                }
+            // 唱片 / 歌词两种视图都只留这一个「匹配」入口：歌词和信息统一打开同一个面板。
+            // 用两字短标签 + 小 padding，右边这点宽度不会挤到居中的标题。
+            TextButton(
+                onClick = { showPicker = true },
+                contentPadding = PaddingValues(horizontal = 8.dp),
+                modifier = Modifier.align(Alignment.CenterEnd),
+            ) {
+                Text(
+                    text = stringResource(R.string.match_entry),
+                    style = MaterialTheme.typography.labelMedium,
+                )
             }
         }
 
-        // 歌词偏移微调：只在歌词模式出现，**单独一行**、右对齐，紧贴在「重新匹配」下方。
-        // 为什么不并进上面那排：两个 TextButton 各有 58dp 的最小宽度，加上「重新匹配」
-        // 约 190dp；在 360~412dp 的机器上那排按钮会直接盖住居中的标题
-        // （标题只占中间二十来 dp）。独占一行后宽度永远够用，标题也不必为它让位。
+        // 歌词偏移微调：只在歌词模式出现，**单独一行**、右对齐，紧贴在「匹配」下方。
+        // 为什么不并进上面那排：两个 TextButton 各有 58dp 的最小宽度，再加上「匹配」，
+        // 在 360~412dp 的机器上那排按钮会盖住居中的标题（标题只占中间二十来 dp）。
+        // 独占一行后宽度永远够用，标题也不必为它让位。
         if (showLyrics) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -494,30 +502,23 @@ fun NowPlayingContent(
         Spacer(Modifier.height(24.dp))
     }
 
-    // 歌词匹配面板叠在播放页之上（它自己也是一个 ModalBottomSheet）
+    // 统一的匹配面板：歌词和歌曲信息共用一套搜索 / 候选 / 勾选字段 / 应用
     if (showPicker) {
-        LyricsPickerSheet(
-            song = song,
-            selectedId = savedCandidate?.id,
-            onPick = { candidate ->
+        MatchPickerSheet(
+            song = searchSong,
+            hasMetadataOverride = hasMetadataOverride,
+            selectedLyricsId = savedLyricsId,
+            selectedMetadataId = savedMetadataId,
+            onPick = { picked, fields ->
                 showPicker = false
-                // 先解析、先显示，再落盘：解析是纯内存操作，用户点完立刻就能看到歌词；
-                // 存盘即使失败（磁盘满 / 仓库内部异常）也不该把已经能看的东西吞掉，只提示一句
-                lyricsDoc = runCatching { LyricsRepository.parse(candidate) }.getOrNull()
-                savedCandidate = candidate
-                showLyrics = true
-                scope.launch {
-                    val saved = runCatching {
-                        LyricsRepository.save(context, song, candidate)
-                    }.isSuccess
-                    if (!saved) {
-                        Toast.makeText(
-                            context,
-                            R.string.lyrics_save_failed,
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }
-                }
+                // 选了歌词就切到歌词页（和以前歌词面板选完立刻看歌词一致）；
+                // 只匹配信息则留在当前的唱片 / 歌词视图。
+                if (MatchField.LYRICS in fields) showLyrics = true
+                onApplyMatch(song, picked, fields)
+            },
+            onRestoreMetadata = {
+                showPicker = false
+                onClearMetadata(song)
             },
             onDismiss = { showPicker = false },
         )

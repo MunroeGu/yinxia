@@ -8,6 +8,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,11 +46,14 @@ fun Artwork(
     targetPx: Int = ArtworkLoader.LARGE_PX,
 ) {
     val context = LocalContext.current
-    var image: ImageBitmap? by remember(song?.id, targetPx) {
+    // 用户匹配/恢复歌曲封面时，ArtworkLoader.clear() 会让版本号变化；
+    // 同一个 song id 的封面因此也会重新加载，而不是一直停在旧位图上。
+    val coverRevision by ArtworkLoader.revision.collectAsState()
+    var image: ImageBitmap? by remember(song?.id, targetPx, coverRevision) {
         mutableStateOf(song?.let { ArtworkLoader.cached(it.id, targetPx) })
     }
 
-    LaunchedEffect(song?.id, targetPx) {
+    LaunchedEffect(song?.id, targetPx, coverRevision) {
         if (song != null) {
             image = ArtworkLoader.load(context, song, targetPx)
         }
